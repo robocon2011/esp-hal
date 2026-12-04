@@ -9,18 +9,18 @@
 //! millisecond.
 
 use core::{
-    mem::{size_of, transmute},
+    mem::{DropGuard, size_of, transmute},
     ptr::NonNull,
-    sync::atomic::{AtomicU8, AtomicU16, AtomicU32, Ordering},
+    sync::atomic::{AtomicU16, AtomicU32, Ordering},
 };
 
 use esp_phy::PhyInitGuard;
 
-use super::{Config, ReceivedPacket, in_isr};
+use super::{Config, in_isr};
 use crate::{
     compat::{
         self,
-        common::str_from_c,
+        common::{str_from_c, task_core},
         mutex,
         queue::{
             queue_create,
@@ -36,8 +36,8 @@ use crate::{
         },
         semaphore,
     },
-    drop_guard::DropGuard,
-    hal::{ram, system::Cpu},
+    counting_lock::CountingLock,
+    hal::ram,
     sys::{
         c_types::{c_char, c_void},
         include::*,
@@ -45,6 +45,9 @@ use crate::{
     time::{blob_ticks_to_micros, blob_ticks_to_millis, millis_to_blob_ticks},
 };
 
+#[cfg(feature = "bredr")]
+mod bredr;
+#[cfg_attr(esp32h4, path = "os_adapter_esp32h4.rs")]
 #[cfg_attr(esp32s31, path = "os_adapter_esp32s31.rs")]
 pub(crate) mod chip_specific;
 
@@ -141,6 +144,8 @@ unsafe extern "C" {
     fn r_conn_stack_deinitEnv();
     fn r_conn_stack_enable() -> i32;
     fn r_conn_stack_disable();
+    #[cfg(feature = "bredr")]
+    fn r_sched_txn_bredrIsEnabled(en: bool);
     fn bt_bb_v2_init_cmplx(value: u8);
     fn coex_pti_v2();
     fn bt_bb_get_tx_pwr_table(length: *mut u8) -> *const i8;
@@ -183,6 +188,8 @@ struct HciDriverPacket {
 }
 
 const HCI_DRIVER_TYPE_CMD: u8 = 0x01;
+#[cfg(feature = "bredr")]
+const HCI_DRIVER_TYPE_EVT: u8 = 0x04;
 
 unsafe extern "C" fn osi_assert(ln: u32, fn_name: *const c_void, param1: u32, param2: u32) {
     unsafe {
@@ -236,7 +243,18 @@ fn eventq_depth(cfg: *mut esp_bt_controller_config_t) -> u16 {
     let mut elem = OsalElemNum::default();
     // On failure `elem` stays zeroed, leaving us with IDF's seed.
     unsafe { r_ble_ll_get_npl_element_info(&raw mut (*cfg).ble, &mut elem) };
+    #[cfg(feature = "bredr")]
+    if bredr_configured(cfg) {
+        elem.evt_count = elem.evt_count.saturating_add(bredr::EXTRA_EVENTS);
+    }
     elem.evt_count.saturating_add(113)
+}
+
+/// Whether `cfg` asks for the BR/EDR controller.
+#[cfg(feature = "bredr")]
+fn bredr_configured(cfg: *const esp_bt_controller_config_t) -> bool {
+    let mode = unsafe { (*cfg).btdm.bluetooth_mode };
+    u32::from(mode) & esp_bt_mode_t_ESP_BT_MODE_CLASSIC_BT != 0
 }
 
 fn ble_stack_init(cfg: *mut esp_bt_controller_config_t) -> i32 {
@@ -311,6 +329,12 @@ fn ble_stack_deinit() {
 
 fn ble_stack_enable() -> i32 {
     unsafe {
+        // Without this flag, the BLE transaction scheduler runs a BLE-only PHY-idle busy-wait
+        // whenever BR/EDR holds the radio and hits an assertion (`btdm_sched.c:1928`).
+        // See <https://github.com/espressif/esp-idf/blob/4dbfecac7e3/components/bt/porting_btdm/controller/ble/src/ble.c#L1510-L1513>.
+        #[cfg(feature = "bredr")]
+        r_sched_txn_bredrIsEnabled(bredr::enabled());
+
         let res = r_base_stack_enable();
         if res != 0 {
             return res;
@@ -344,6 +368,8 @@ fn bt_controller_deinit() {
         }
 
         r_ble_hci_trans_cfg_hs(None, core::ptr::null(), None, core::ptr::null());
+        #[cfg(feature = "bredr")]
+        bredr::stack_deinit();
         ble_stack_deinit();
         r_btdm_hci_fc_env_deinit();
         r_btdm_task_deinit();
@@ -390,6 +416,7 @@ fn esp_bt_controller_init(cfg: *mut esp_bt_controller_config_t) -> esp_err_t {
         coex_pti_v2();
         // Same ROM pointer 802.15.4 TX needs on S31. A null/stale
         // `coex_pti_tab_ptr` leaves the BB waiting for a PTI grant.
+        #[cfg(soc_has_wifi)]
         {
             unsafe extern "C" {
                 static mut coex_pti_tab_ptr: u32;
@@ -400,6 +427,12 @@ fn esp_bt_controller_init(cfg: *mut esp_bt_controller_config_t) -> esp_err_t {
 
         let res = ble_stack_init(cfg);
         if res != 0 {
+            bt_controller_deinit();
+            return ESP_FAIL as _;
+        }
+
+        #[cfg(feature = "bredr")]
+        if bredr_configured(cfg) && bredr::stack_init(cfg) != 0 {
             bt_controller_deinit();
             return ESP_FAIL as _;
         }
@@ -417,6 +450,8 @@ fn esp_bt_controller_init(cfg: *mut esp_bt_controller_config_t) -> esp_err_t {
         // the previous callback pointer (often a ROM address), not an
         // error code.
         let _prev = r_btdm_hci_trans_register_tx(btdm_hci_controller_tx as *const c_void, false);
+        #[cfg(feature = "bredr")]
+        bredr::register_hci_tx();
     }
 
     set_controller_status(esp_bt_controller_status_t_ESP_BT_CONTROLLER_STATUS_INITED);
@@ -458,8 +493,8 @@ fn esp_bt_controller_enable(_mode: esp_bt_mode_t) -> esp_err_t {
         return ESP_FAIL as _;
     }
 
-    hci_fc.defuse();
-    ble_stack.defuse();
+    DropGuard::dismiss(hci_fc);
+    DropGuard::dismiss(ble_stack);
 
     set_controller_status(esp_bt_controller_status_t_ESP_BT_CONTROLLER_STATUS_ENABLED);
     0
@@ -671,28 +706,20 @@ extern "C" fn wr_btdm_coex_register_ble_cb(_ty: u32, _func: *mut c_void) -> i32 
     }
 }
 
-/// Hands a complete HCI packet, indicator byte first, to the host reader.
-fn queue_rx_packet(header: &[u8], payload: &[u8]) {
-    let mut data = alloc::vec::Vec::with_capacity(header.len() + payload.len());
-    data.extend_from_slice(header);
-    data.extend_from_slice(payload);
-
-    super::dump_packet_info(&data);
-    super::BT_STATE.with(|state| {
-        state.rx_queue.push_back(ReceivedPacket {
-            data: data.into_boxed_slice(),
-        });
-    });
-    crate::ble::controller::hci_read_data_available();
-}
-
+/// Receives the controller's events for commands sent through `r_btdm_hci_trans_rx`.
+///
+/// "Tx" is from the controller's side. These are mostly Command Complete and Command Status
+/// events, so losing one would leave the host waiting.
 extern "C" fn btdm_hci_controller_tx(pkt: *mut HciDriverPacket) -> i32 {
     let Some(pkt) = (unsafe { pkt.as_mut() }) else {
         return -1;
     };
-    queue_rx_packet(&[pkt.type_], unsafe {
-        core::slice::from_raw_parts(pkt.data, pkt.length as usize)
-    });
+    let payload = unsafe { core::slice::from_raw_parts(pkt.data, pkt.length as usize) };
+    #[cfg(feature = "bredr")]
+    if pkt.type_ == HCI_DRIVER_TYPE_EVT {
+        bredr::observe_event(payload);
+    }
+    super::queue_rx_packet([&[pkt.type_][..], payload].into_iter());
     unsafe { r_btdm_hci_trans_buf_free(core::ptr::from_mut(pkt)) };
     0
 }
@@ -700,17 +727,22 @@ extern "C" fn btdm_hci_controller_tx(pkt: *mut HciDriverPacket) -> i32 {
 unsafe extern "C" fn ble_hs_hci_rx_evt(cmd: *const u8, _arg: *const c_void) -> i32 {
     let event = unsafe { *cmd };
     let len = unsafe { *cmd.add(1) };
-    queue_rx_packet(&[0x04, event, len], unsafe {
-        core::slice::from_raw_parts(cmd.add(2), len as usize)
-    });
+    let payload = unsafe { core::slice::from_raw_parts(cmd.add(2), len as usize) };
+    #[cfg(feature = "bredr")]
+    bredr::observe_event(unsafe { core::slice::from_raw_parts(cmd, len as usize + 2) });
+    super::queue_rx_packet([&[0x04, event, len][..], payload].into_iter());
     unsafe { r_ble_hci_trans_buf_free(cmd) };
     0
 }
 
 unsafe extern "C" fn ble_hs_rx_data(om: *const OsMbuf, _arg: *const c_void) -> i32 {
-    queue_rx_packet(&[0x02], unsafe {
-        core::slice::from_raw_parts((*om).om_data, (*om).om_len as usize)
-    });
+    // The controller may split one ACL packet over a chain of mbufs.
+    let chain = || {
+        core::iter::successors(unsafe { om.as_ref() }, |mbuf| unsafe { mbuf.next.as_ref() })
+            .map(|mbuf| unsafe { core::slice::from_raw_parts(mbuf.om_data, mbuf.om_len as usize) })
+    };
+
+    super::queue_rx_packet(core::iter::once(&[0x02][..]).chain(chain()));
     unsafe { r_os_mbuf_free_chain(om.cast_mut()) };
     0
 }
@@ -727,8 +759,7 @@ fn send_hci_packet(packet: &[u8]) {
             // `r_ble_hci_trans_hs_cmd_tx`.
             let pkt = r_btdm_hci_trans_buf_alloc(HCI_DRIVER_TYPE_CMD, 0);
             if pkt.is_null() {
-                warn!("r_btdm_hci_trans_buf_alloc failed");
-                return;
+                super::out_of_memory("an HCI command buffer", packet.len() - 1);
             }
             (*pkt).type_ = HCI_DRIVER_TYPE_CMD;
             (*pkt).length = (packet.len() - 1) as u16;
@@ -738,14 +769,19 @@ fn send_hci_packet(packet: &[u8]) {
                 warn!("r_btdm_hci_trans_rx returned {}", res);
             }
         } else if packet[0] == DATA_TYPE_ACL {
-            let om = r_os_msys_get_pkthdr(packet.len() as u16, ACL_DATA_MBUF_LEADINGSPACE as u16);
-            if om.is_null() {
-                warn!("r_os_msys_get_pkthdr failed");
+            #[cfg(feature = "bredr")]
+            if bredr::is_acl(packet) {
+                bredr::send_acl(packet);
                 return;
             }
+            let om = r_os_msys_get_pkthdr(packet.len() as u16, ACL_DATA_MBUF_LEADINGSPACE as u16);
+            if om.is_null() {
+                super::out_of_memory("an ACL mbuf", packet.len() - 1);
+            }
+            // The append allocates further blocks when the packet does not fit the first one.
             let res = r_os_mbuf_append(om, packet.as_ptr().add(1), (packet.len() - 1) as u16);
             if res != 0 {
-                panic!("r_os_mbuf_append returned {}", res);
+                super::out_of_memory("an ACL mbuf", packet.len() - 1);
             }
             *((*om).om_data as *mut u8).add(1) = 0;
             let res = r_ble_hci_trans_hs_acl_tx(om);
@@ -778,7 +814,12 @@ unsafe extern "C" fn btdm_lp_wake_up_cb(arg: *mut c_void) {
     let params = arg.cast::<u32>();
     super::modem_phy_acquire();
     if !params.is_null() {
-        let by_bt = esp_hal::rtc_cntl::wakeup_cause().contains(esp_hal::rtc_cntl::WakeupSource::Bt);
+        let by_bt = cfg_select! {
+            sleep_driver_supported => {
+                esp_hal::rtc_cntl::wakeup_cause().contains(esp_hal::rtc_cntl::WakeupSource::Bt)
+            }
+            _ => false,
+        };
         unsafe {
             let value = params.read_volatile();
             params.write_volatile(if by_bt {
@@ -791,6 +832,7 @@ unsafe extern "C" fn btdm_lp_wake_up_cb(arg: *mut c_void) {
 }
 
 /// Returns whether the controller refuses a light sleep, because its next event is too close.
+#[cfg(sleep_driver_supported)]
 pub(super) fn controller_skips_light_sleep() -> bool {
     unsafe extern "C" {
         fn r_btdm_sleep_should_skip_light_sleep_check() -> bool;
@@ -861,6 +903,9 @@ pub(crate) fn ble_init(config: &Config) -> PhyInitGuard<'static> {
     let res = esp_bt_controller_enable(esp_bt_mode_t_ESP_BT_MODE_BLE);
     assert!(res == 0, "esp_bt_controller_enable returned {}", res);
 
+    #[cfg(modem_retention = "regdma")]
+    super::mac_bb::init(config.modem_sleep() && super::lp_clk::light_sleep_supported());
+
     if config.modem_sleep() {
         super::lp_clk::claim_wake_source();
     }
@@ -875,6 +920,8 @@ pub(crate) fn ble_init(config: &Config) -> PhyInitGuard<'static> {
 
 pub(crate) fn ble_deinit() {
     super::lp_clk::release_wake_source();
+    #[cfg(modem_retention = "regdma")]
+    super::mac_bb::deinit();
     super::modem_phy_acquire();
     super::set_modem_sleep(false);
 
@@ -910,8 +957,7 @@ const BTDM_OSAL_INVALID_PARM: i32 = 3;
 const BTDM_OSAL_TIMEOUT: i32 = 6;
 
 static EVENTQ_DEPTH: AtomicU16 = AtomicU16::new(16);
-static CRITICAL_NEST: AtomicU8 = AtomicU8::new(0);
-static CRITICAL_TOKEN: AtomicU32 = AtomicU32::new(0);
+static CRITICAL: CountingLock = CountingLock::new();
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -1465,30 +1511,20 @@ extern "C" fn wr_btdm_osal_get_time_forever() -> u32 {
 extern "C" fn wr_btdm_osal_hw_enter_critical() -> u32 {
     // We count calls because in at least one place, the blob doesn't pass the returned number back
     // to `exit_critical`.
-    let last = CRITICAL_NEST.fetch_add(1, Ordering::Release);
-    if last == 0 {
-        let token = unsafe { crate::ble::ESP_RADIO_LOCK.acquire().inner() };
-        CRITICAL_TOKEN.store(token, Ordering::Relaxed);
-    }
+    unsafe { CRITICAL.acquire() };
     0
 }
 
 #[unsafe(no_mangle)]
 #[ram]
 extern "C" fn wr_btdm_osal_hw_exit_critical(_ctx: u32) {
-    if CRITICAL_NEST.fetch_sub(1, Ordering::Release) == 1 {
-        let last = CRITICAL_TOKEN.load(Ordering::Relaxed);
-
-        unsafe {
-            crate::ble::ESP_RADIO_LOCK.release(esp_sync::RestoreState::new(last));
-        }
-    }
+    unsafe { CRITICAL.release() };
 }
 
 #[unsafe(no_mangle)]
 #[ram]
 extern "C" fn wr_btdm_osal_hw_is_in_critical() -> u8 {
-    CRITICAL_NEST.load(Ordering::Acquire)
+    CRITICAL.nesting() as u8
 }
 
 #[unsafe(no_mangle)]
@@ -1511,11 +1547,7 @@ extern "C" fn wr_btdm_osal_task_create(
             task_func,
             arg,
             priority.min(crate::preempt::max_task_priority()),
-            if core_id < Cpu::COUNT as u32 {
-                Some(core_id)
-            } else {
-                None
-            },
+            Some(task_core(core_id)),
             stack_size as usize,
         );
         if !task_handle.is_null() {

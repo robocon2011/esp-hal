@@ -1,11 +1,15 @@
-use alloc::vec::Vec;
 use core::{mem::transmute, ptr::NonNull};
 
 use esp_phy::PhyInitGuard;
 
-use super::{Config, ReceivedPacket, in_isr};
+use super::{Config, in_isr};
 use crate::{
-    compat::{self, OSI_FUNCS_TIME_BLOCKING, common::str_from_c, queue},
+    compat::{
+        self,
+        OSI_FUNCS_TIME_BLOCKING,
+        common::{str_from_c, task_core},
+        queue,
+    },
     hal::time::Instant,
     sys::{c_types::*, include::*},
     time::{blob_ticks_to_micros, blob_ticks_to_millis, millis_to_blob_ticks},
@@ -405,7 +409,7 @@ unsafe extern "C" fn task_create(
             task_func,
             param,
             prio,
-            if core_id < 2 { Some(core_id) } else { None },
+            Some(task_core(core_id)),
             stack_depth as usize,
         );
         *(task_handle as *mut usize) = task.as_ptr() as usize;
@@ -605,14 +609,11 @@ unsafe extern "C" fn coex_core_ble_conn_dyn_prio_get(_low: *mut bool, _high: *mu
     todo!()
 }
 
-#[allow(unused)]
-unsafe extern "C" fn coex_schm_status_bit_set(_type: u32, _status: u32) {
-    trace!("coex_schm_status_bit_set is an empty stub");
-}
-
-#[allow(unused)]
-unsafe extern "C" fn coex_schm_status_bit_clear(_type: u32, _status: u32) {
-    trace!("coex_schm_status_bit_clear is an empty stub");
+coex_fns! {
+    #[allow(unused)]
+    fn coex_schm_status_bit_set(typ: u32, status: u32);
+    #[allow(unused)]
+    fn coex_schm_status_bit_clear(typ: u32, status: u32);
 }
 
 unsafe extern "C" fn ble_npl_hw_is_in_critical() -> u8 {
@@ -1136,19 +1137,26 @@ unsafe extern "C" fn controller_wakeup_cb(arg: *mut c_void) {
         #[cfg(not(esp32c2))]
         r_ble_rtc_wake_up_state_clr();
 
-        // The controller passes its `bt_wakeup_params_t`. Bit 31 tells it that the BLE timer
-        // ended the light sleep.
+        // ESP-IDF: `controller_wakeup_cb()` and `bt_wakeup_params_t` in `bt.c`.
+        // Bits 0..20 hold `rtc_freq`, bit 31 tells the controller that the BLE timer ended the
+        // light sleep.
         const BT_WAKEUP: u32 = 1 << 31;
+        const RTC_FREQ_MASK: u32 = 0xfffff;
         let params = arg.cast::<u32>();
         if !params.is_null() {
             let by_bt =
                 esp_hal::rtc_cntl::wakeup_cause().contains(esp_hal::rtc_cntl::WakeupSource::Bt);
-            let value = params.read_volatile();
-            params.write_volatile(if by_bt {
-                value | BT_WAKEUP
+            let mut value = params.read_volatile();
+            if by_bt {
+                value |= BT_WAKEUP;
             } else {
-                value & !BT_WAKEUP
-            });
+                value &= !BT_WAKEUP;
+            }
+            if super::lp_clk::source_is_rc(esp_hal::clock::ll::ble_lp_clk_root_source) {
+                let freq = super::lp_clk::frequency_hz();
+                value = (value & !RTC_FREQ_MASK) | (freq & RTC_FREQ_MASK);
+            }
+            params.write_volatile(value);
         }
     }
     super::modem_phy_acquire();
@@ -1291,6 +1299,9 @@ pub(crate) fn ble_init(config: &Config) -> PhyInitGuard<'static> {
             register_modem_sleep();
         }
 
+        #[cfg(modem_retention = "regdma")]
+        super::mac_bb::init(config.modem_sleep() && super::lp_clk::light_sleep_supported());
+
         #[cfg(feature = "coex")]
         crate::sys::include::coex_enable();
 
@@ -1336,6 +1347,8 @@ pub(crate) fn ble_init(config: &Config) -> PhyInitGuard<'static> {
 
 pub(crate) fn ble_deinit() {
     super::lp_clk::release_wake_source();
+    #[cfg(modem_retention = "regdma")]
+    super::mac_bb::deinit();
     super::modem_phy_acquire();
     super::set_modem_sleep(false);
 
@@ -1378,25 +1391,12 @@ unsafe extern "C" fn ble_hs_hci_rx_evt(cmd: *const u8, arg: *const c_void) -> i3
     let payload = unsafe { core::slice::from_raw_parts(cmd.offset(2), len) };
     trace!("$ pld = {:?}", payload);
 
-    let mut data = Vec::with_capacity(len + 3);
-    data.push(0x04); // this is an event
-    data.push(event);
-    data.push(len as u8);
-    data.extend_from_slice(payload);
-
-    super::dump_packet_info(&data);
-
-    super::BT_STATE.with(|state| {
-        state.rx_queue.push_back(ReceivedPacket {
-            data: data.into_boxed_slice(),
-        });
-    });
+    // 0x04: this is an event
+    super::queue_rx_packet([&[0x04, event, len as u8][..], payload].into_iter());
 
     unsafe {
         r_ble_hci_trans_buf_free(cmd);
     }
-
-    crate::ble::controller::hci_read_data_available();
 
     0
 }
@@ -1404,27 +1404,18 @@ unsafe extern "C" fn ble_hs_hci_rx_evt(cmd: *const u8, arg: *const c_void) -> i3
 unsafe extern "C" fn ble_hs_rx_data(om: *const OsMbuf, arg: *const c_void) -> i32 {
     trace!("ble_hs_rx_data {:?} {:?}", om, arg);
 
-    let data_ptr = unsafe { (*om).om_data };
-    let len = unsafe { (*om).om_len };
-    let data_slice = unsafe { core::slice::from_raw_parts(data_ptr, len as usize) };
+    // The controller may split one ACL packet over a chain of mbufs.
+    let chain = || {
+        core::iter::successors(unsafe { om.as_ref() }, |mbuf| unsafe { mbuf.next.as_ref() })
+            .map(|mbuf| unsafe { core::slice::from_raw_parts(mbuf.om_data, mbuf.om_len as usize) })
+    };
 
-    let mut data = Vec::with_capacity(data_slice.len() + 1);
-    data.push(0x02); // ACL
-    data.extend_from_slice(data_slice);
-
-    super::dump_packet_info(&data);
-
-    super::BT_STATE.with(|state| {
-        state.rx_queue.push_back(ReceivedPacket {
-            data: data.into_boxed_slice(),
-        });
-    });
+    // 0x02: ACL
+    super::queue_rx_packet(core::iter::once(&[0x02][..]).chain(chain()));
 
     unsafe {
         r_os_mbuf_free_chain(om as *mut _);
     }
-
-    crate::ble::controller::hci_read_data_available();
 
     0
 }
@@ -1446,6 +1437,9 @@ fn send_packet(packet: &[u8]) {
     unsafe {
         if packet[0] == DATA_TYPE_COMMAND {
             let cmd = r_ble_hci_trans_buf_alloc(BLE_HCI_TRANS_BUF_CMD);
+            if cmd.is_null() {
+                super::out_of_memory("an HCI command buffer", packet.len() - 1);
+            }
             core::ptr::copy_nonoverlapping(
                 &raw const packet[1], // don't send the TYPE
                 cmd as *mut u8,
@@ -1459,9 +1453,15 @@ fn send_packet(packet: &[u8]) {
             }
         } else if packet[0] == DATA_TYPE_ACL {
             let om = r_os_msys_get_pkthdr(packet.len() as u16, ACL_DATA_MBUF_LEADINGSPACE as u16);
+            if om.is_null() {
+                super::out_of_memory("an ACL mbuf", packet.len() - 1);
+            }
 
+            // The append allocates further blocks when the packet does not fit the first one.
             let res = r_os_mbuf_append(om, packet.as_ptr().offset(1), (packet.len() - 1) as u16);
-            assert!(res == 0, "r_os_mbuf_append returned {}", res);
+            if res != 0 {
+                super::out_of_memory("an ACL mbuf", packet.len() - 1);
+            }
 
             // this modification of the ACL data packet makes it getting sent and
             // received by the other side

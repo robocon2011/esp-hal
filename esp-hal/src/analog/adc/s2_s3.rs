@@ -8,7 +8,7 @@ use portable_atomic::{AtomicU32, Ordering};
 use procmacros::{handler, ram};
 
 pub use self::calibration::*;
-use super::{AdcCalScheme, AdcChannel, AdcConfig, AdcPin, Attenuation};
+use super::{AdcCalScheme, AdcChannel, AdcConfig, AdcPin, Attenuation, Error};
 use crate::{
     Async,
     Blocking,
@@ -90,19 +90,20 @@ fn init_hardware<ADCX: RegisterAccess>() {
         w.hall_phase_force().set_bit()
     });
 
-    // Set power to SW power on
-    #[cfg(esp32s2)]
-    sensors
-        .sar_meas1_ctrl1()
-        .modify(|_, w| w.rtc_saradc_clkgate_en().set_bit());
-
-    #[cfg(esp32s3)]
-    sensors
-        .sar_peri_clk_gate_conf()
-        .modify(|_, w| w.saradc_clk_en().set_bit());
+    cfg_select! {
+        esp32s2 => {
+            sensors
+                .sar_meas1_ctrl1()
+                .modify(|_, w| w.rtc_saradc_clkgate_en().set_bit());
+        }
+        esp32s3 => {
+            crate::system::PeripheralClockControl::set_enabled_untracked(Peripheral::SarAdc, true)
+        }
+    }
 
     sensors.sar_power_xpd_sar().modify(|_, w| unsafe {
         w.sarclk_en().set_bit();
+        // Force the SAR ADC on.
         w.force_xpd_sar().bits(0b11)
     });
 
@@ -112,11 +113,17 @@ fn init_hardware<ADCX: RegisterAccess>() {
     sensors
         .sar_meas1_ctrl1()
         .modify(|_, w| unsafe { w.force_xpd_amp().bits(0b11) });
-    sensors.sar_amp_ctrl3().modify(|_, w| unsafe {
-        w.amp_rst_fb_fsm().bits(0);
-        w.amp_short_ref_fsm().bits(0);
-        w.amp_short_ref_gnd_fsm().bits(0)
-    });
+    let configure_amp = || {
+        sensors.sar_amp_ctrl3().modify(|_, w| unsafe {
+            w.amp_rst_fb_fsm().bits(0);
+            w.amp_short_ref_fsm().bits(0);
+            w.amp_short_ref_gnd_fsm().bits(0)
+        });
+    };
+    cfg_select! {
+        esp32s2 => crate::analog::ADC_DAC_LOCK.lock(configure_amp),
+        _ => configure_amp(),
+    }
     sensors.sar_amp_ctrl1().modify(|_, w| unsafe {
         w.sar_amp_wait1().bits(1);
         w.sar_amp_wait2().bits(1)
@@ -230,14 +237,12 @@ impl RegisterAccess for crate::peripherals::ADC1<'_> {
     }
 
     fn set_sar_clk_div() {
-        #[cfg(esp32s2)]
-        SENS::regs()
-            .sar_reader1_ctrl()
-            .modify(|_, w| unsafe { w.sar1_clk_div().bits(1) });
-        #[cfg(esp32s3)]
-        SENS::regs()
-            .sar_reader1_ctrl()
-            .modify(|_, w| unsafe { w.sar_sar1_clk_div().bits(1) });
+        SENS::regs().sar_reader1_ctrl().modify(|_, w| unsafe {
+            cfg_select! {
+                esp32s2 => w.sar1_clk_div().bits(1),
+                _ => w.sar_sar1_clk_div().bits(1),
+            }
+        });
     }
 
     fn calibration_init() {
@@ -364,14 +369,12 @@ impl RegisterAccess for crate::peripherals::ADC2<'_> {
     }
 
     fn set_sar_clk_div() {
-        #[cfg(esp32s2)]
-        SENS::regs()
-            .sar_reader2_ctrl()
-            .modify(|_, w| unsafe { w.sar2_clk_div().bits(1) });
-        #[cfg(esp32s3)]
-        SENS::regs()
-            .sar_reader2_ctrl()
-            .modify(|_, w| unsafe { w.sar_sar2_clk_div().bits(1) });
+        SENS::regs().sar_reader2_ctrl().modify(|_, w| unsafe {
+            cfg_select! {
+                esp32s2 => w.sar2_clk_div().bits(1),
+                _ => w.sar_sar2_clk_div().bits(1),
+            }
+        });
     }
 
     fn calibration_init() {
@@ -435,7 +438,7 @@ where
     ADCX: RegisterAccess + 'd,
 {
     /// Creates a new ADC instance with the given configuration.
-    pub fn new(adc_instance: ADCX, config: AdcConfig<ADCX>) -> Self
+    pub fn new(adc_instance: ADCX, config: AdcConfig<ADCX>) -> Result<Self, Error>
     where
         ADCX: super::AdcCalEfuse + super::CalibrationAccess,
     {
@@ -457,14 +460,14 @@ where
         // already be set here and would make the first read return a stale result.
         ADCX::reset();
 
-        Adc {
+        Ok(Adc {
             _adc: adc_instance,
             attenuations,
             init_codes,
             active_channel: None,
             _guard: guard,
             _phantom: PhantomData,
-        }
+        })
     }
 
     /// Reconfigures the ADC driver to operate in asynchronous mode.
@@ -489,15 +492,16 @@ where
     /// Starts and waits for a conversion on the specified pin and returns the
     /// result.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the channel was not configured in [`AdcConfig`].
-    pub fn read_blocking<PIN, CS>(&mut self, pin: &mut AdcPin<PIN, ADCX, CS>) -> u16
+    /// Returns [`Error::ChannelNotConfigured`] if the channel was not configured in
+    /// [`AdcConfig`].
+    pub fn read_blocking<PIN, CS>(&mut self, pin: &mut AdcPin<PIN, ADCX, CS>) -> Result<u16, Error>
     where
         PIN: AdcChannel,
         CS: AdcCalScheme<ADCX>,
     {
-        self.start_sample(pin);
+        self.start_sample(pin)?;
 
         // Wait for ADC to finish conversion
         while !ADCX::is_done() {}
@@ -507,7 +511,7 @@ where
         ADCX::reset();
 
         // Postprocess converted value according to calibration scheme used for pin
-        pin.cal_scheme.adc_val(converted_value)
+        Ok(pin.cal_scheme.adc_val(converted_value))
     }
 
     /// Requests that the ADC begin a conversion on the specified pin.
@@ -516,13 +520,14 @@ where
     /// expected that the ADC will be able to sample whatever channel
     /// underlies the pin.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the channel was not configured in [`AdcConfig`].
+    /// Returns [`Error::ChannelNotConfigured`] if the channel was not configured in
+    /// [`AdcConfig`].
     pub fn read_oneshot<PIN, CS>(
         &mut self,
         pin: &mut super::AdcPin<PIN, ADCX, CS>,
-    ) -> nb::Result<u16, ()>
+    ) -> nb::Result<u16, Error>
     where
         PIN: super::AdcChannel,
         CS: super::AdcCalScheme<ADCX>,
@@ -536,9 +541,8 @@ where
             }
         } else {
             // If no conversions are in progress, start a new one for given channel
+            self.start_sample(pin).map_err(nb::Error::Other)?;
             self.active_channel = Some(pin.pin.adc_channel());
-
-            self.start_sample(pin);
         }
 
         // Wait for ADC to finish conversion
@@ -586,13 +590,13 @@ where
     ADCX: RegisterAccess + 'd,
     Dm: crate::DriverMode,
 {
-    fn start_sample<PIN, CS>(&mut self, pin: &mut AdcPin<PIN, ADCX, CS>)
+    fn start_sample<PIN, CS>(&mut self, pin: &mut AdcPin<PIN, ADCX, CS>) -> Result<(), Error>
     where
         PIN: AdcChannel,
         CS: AdcCalScheme<ADCX>,
     {
         let channel = pin.pin.adc_channel();
-        let attenuation = super::channel_attenuation(&self.attenuations, channel);
+        let attenuation = super::channel_attenuation(&self.attenuations, channel)?;
 
         // Reprogrammed for every conversion: the regi2c block is shared with the PHY,
         // so the code cannot be assumed to survive between reads.
@@ -603,6 +607,8 @@ where
 
         ADCX::clear_start_sample();
         ADCX::start_sample();
+
+        Ok(())
     }
 }
 
@@ -635,23 +641,27 @@ where
     /// Takes an [`AdcPin`] reference, as it is expected that the
     /// ADC will be able to sample whatever channel underlies the pin.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the channel was not configured in [`AdcConfig`].
-    pub async fn read_oneshot<PIN, CS>(&mut self, pin: &mut AdcPin<PIN, ADCX, CS>) -> u16
+    /// Returns [`Error::ChannelNotConfigured`] if the channel was not configured in
+    /// [`AdcConfig`].
+    pub async fn read_oneshot<PIN, CS>(
+        &mut self,
+        pin: &mut AdcPin<PIN, ADCX, CS>,
+    ) -> Result<u16, Error>
     where
         ADCX: Instance,
         PIN: AdcChannel,
         CS: AdcCalScheme<ADCX>,
     {
-        self.start_sample(pin);
+        self.start_sample(pin)?;
 
         AdcFuture::new(self).await;
 
         let converted_value = ADCX::read_data();
         ADCX::reset();
 
-        pin.cal_scheme.adc_val(converted_value)
+        Ok(pin.cal_scheme.adc_val(converted_value))
     }
 }
 
@@ -840,7 +850,7 @@ impl super::AdcCalEfuse for crate::peripherals::ADC1<'_> {
         crate::efuse::rtc_calib_init_code(AdcCalibUnit::ADC1, atten)
     }
 
-    fn cal_mv(atten: Attenuation) -> u16 {
+    fn cal_mv(atten: Attenuation) -> Option<u16> {
         crate::efuse::rtc_calib_cal_mv(AdcCalibUnit::ADC1, atten)
     }
 
@@ -854,7 +864,7 @@ impl super::AdcCalEfuse for crate::peripherals::ADC2<'_> {
         crate::efuse::rtc_calib_init_code(AdcCalibUnit::ADC2, atten)
     }
 
-    fn cal_mv(atten: Attenuation) -> u16 {
+    fn cal_mv(atten: Attenuation) -> Option<u16> {
         crate::efuse::rtc_calib_cal_mv(AdcCalibUnit::ADC2, atten)
     }
 

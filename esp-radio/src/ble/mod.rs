@@ -1,12 +1,15 @@
 //! Bluetooth Low Energy HCI interface
 
 mod lp_clk;
+#[cfg(modem_retention = "regdma")]
+#[path = "mac_bb_regdma.rs"]
+mod mac_bb;
 
 #[cfg_attr(bt_controller = "btdm", path = "btdm/mod.rs")]
 #[cfg_attr(bt_controller = "npl", path = "npl/mod.rs")]
 #[cfg_attr(bt_controller = "btdm2", path = "btdm2/mod.rs")]
 pub(crate) mod porting;
-use alloc::{boxed::Box, collections::vec_deque::VecDeque};
+use alloc::{boxed::Box, collections::vec_deque::VecDeque, vec::Vec};
 
 use docsplay::Display;
 use esp_sync::NonReentrantMutex;
@@ -20,9 +23,12 @@ pub struct InvalidConfigError;
 
 impl core::error::Error for InvalidConfigError {}
 
+#[cfg(modem_retention = "regdma")]
+pub use mac_bb::{RetentionMemory, RetentionStorage, install_retention_memory};
 // Expose chip-specific configuration types
 pub use porting::chip_specific::*;
 
+#[cfg(bt_controller = "npl")]
 pub(crate) static ESP_RADIO_LOCK: esp_sync::RawMutex = esp_sync::RawMutex::new();
 
 /// Returns whether the caller runs in an interrupt handler.
@@ -53,6 +59,7 @@ pub(crate) fn modem_sleep_enabled() -> bool {
 pub(crate) fn modem_phy_release() {
     if !MODEM_PHY_OFF.swap(true, portable_atomic::Ordering::SeqCst) {
         esp_phy::disable_phy();
+        unlock_cpu_frequency();
     }
 }
 
@@ -62,9 +69,22 @@ pub(crate) fn modem_phy_release() {
 pub(crate) fn modem_phy_acquire() -> bool {
     let restore = MODEM_PHY_OFF.swap(false, portable_atomic::Ordering::SeqCst);
     if restore {
+        lock_cpu_frequency();
         core::mem::forget(esp_phy::enable_phy());
     }
     restore
+}
+
+/// Keeps the CPU clock at its configured frequency while the controller uses the PHY.
+pub(crate) fn lock_cpu_frequency() {
+    #[cfg(bt_requires_fast_cpu)]
+    esp_hal::clock::CpuFrequencyLock::acquire();
+}
+
+/// Releases the lock taken by [`lock_cpu_frequency`].
+pub(crate) fn unlock_cpu_frequency() {
+    #[cfg(bt_requires_fast_cpu)]
+    esp_hal::clock::CpuFrequencyLock::release();
 }
 
 unstable_module! {
@@ -105,11 +125,14 @@ enum HciOutType {
 pub(crate) const MAX_HCI_CMD_PACKET_LEN: usize = 1 + 3 + 255;
 
 /// The largest outgoing HCI ACL data packet that this connector supports: indicator (1) + header
-/// (4) + data (up to 255).
+/// (4) + data.
 ///
-/// `trouble-host` splits outgoing ACL data at the size that the controller reports (`LE Read
-/// Buffer Size`). `Transport::write` rejects ACL packets with more than 255 data bytes.
-pub(crate) const MAX_HCI_ACL_PACKET_LEN: usize = 1 + 4 + 255;
+/// Hosts split outgoing ACL data at the size that the controller reports. For BLE (`LE Read
+/// Buffer Size`) that fits in 255 bytes. For BR/EDR (`Read Buffer Size`) the ESP32 reports 1021
+/// bytes, the payload of the largest baseband packet (3-DH5). `Transport::write` rejects longer
+/// ACL packets.
+pub(crate) const MAX_HCI_ACL_PACKET_LEN: usize =
+    1 + 4 + if cfg!(feature = "bredr") { 1021 } else { 255 };
 
 /// The largest outgoing HCI packet that this connector supports, including the packet type
 /// indicator byte.
@@ -293,6 +316,50 @@ pub(crate) fn clear_bt_state() {
         state.rx_queue.clear();
         state.partial_read = None;
     });
+}
+
+/// Panics because there is no memory for a BLE packet.
+///
+/// The host and the controller cannot stay in step once an HCI packet is lost, and BLE stays
+/// unusable until a reboot. Panicking at least names the cause.
+#[cold]
+pub(crate) fn out_of_memory(what: &str, len: usize) -> ! {
+    // A comfortable free heap points at an exhausted controller pool instead.
+    panic!(
+        "BLE: out of memory, cannot allocate {} of {} bytes ({} bytes of internal heap free)",
+        what,
+        len,
+        unsafe { crate::compat::malloc::get_free_internal_heap_size() }
+    )
+}
+
+/// Copies an HCI packet into the receive queue, and wakes the host reader.
+///
+/// `parts` make up the packet, indicator byte first. Panics when the heap cannot hold the packet.
+pub(crate) fn queue_rx_packet<'a>(parts: impl Iterator<Item = &'a [u8]> + Clone) {
+    let len = parts.clone().map(<[u8]>::len).sum::<usize>();
+
+    let mut data = Vec::new();
+    // An exact reservation keeps `into_boxed_slice` from reallocating.
+    if data.try_reserve_exact(len).is_err() {
+        out_of_memory("a received HCI packet", len);
+    }
+    parts.for_each(|part| data.extend_from_slice(part));
+    dump_packet_info(&data);
+
+    let queued = BT_STATE.with(|state| {
+        if state.rx_queue.try_reserve(1).is_err() {
+            return false;
+        }
+        state.rx_queue.push_back(ReceivedPacket {
+            data: data.into_boxed_slice(),
+        });
+        true
+    });
+    if !queued {
+        out_of_memory("a received HCI packet", len);
+    }
+    controller::hci_read_data_available();
 }
 
 /// Checks if there is any HCI data available to read.

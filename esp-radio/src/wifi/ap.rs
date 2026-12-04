@@ -14,6 +14,10 @@ pub struct AccessPointConfig {
     /// Whether the SSID is hidden or visible.
     pub(crate) ssid_hidden: bool,
     /// The channel the access point will operate on.
+    ///
+    /// The channel must be allowed in the configured country (see
+    /// [`ControllerConfig`](super::ControllerConfig)). Applying the configuration fails with
+    /// [`WifiError::InvalidArguments`] if the channel is not allowed.
     pub(crate) channel: u8,
     /// The secondary channel configuration.
     pub(crate) secondary_channel: Option<SecondaryChannel>,

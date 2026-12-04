@@ -13,21 +13,20 @@
 
 use embassy_executor::Spawner;
 use esp_backtrace as _;
-#[cfg(not(feature = "esp32s31"))]
+#[cfg(adc_line_calibration)]
 use esp_hal::analog::adc::AdcCalLine;
 use esp_hal::{
     analog::adc::{Adc, AdcConfig, Attenuation},
     delay::Delay,
     timer::timg::TimerGroup,
 };
-use esp_println::println;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
 #[esp_hal::main]
 async fn main(_spawner: Spawner) {
-    esp_println::logger::init_logger_from_env();
     let peripherals = esp_hal::init(esp_hal::Config::default());
+    esp_log::init_uart!(peripherals);
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
 
@@ -41,21 +40,24 @@ async fn main(_spawner: Spawner) {
 
     // The ESP32-S31 has no calibration scheme implemented.
     let mut pin1 = cfg_select! {
-        feature = "esp32s31" => adc1_config.enable_pin(adc1_pin, Attenuation::_11dB),
-        _ => adc1_config
+        adc_line_calibration => adc1_config
             .enable_pin_with_cal::<_, AdcCalLine<esp_hal::peripherals::ADC1<'static>>>(
                 adc1_pin,
                 Attenuation::_11dB,
-            ),
+            )
+            .unwrap(),
+        _ => adc1_config.enable_pin(adc1_pin, Attenuation::_11dB),
     };
 
-    let mut adc1 = Adc::new(peripherals.ADC1, adc1_config).into_async();
+    let mut adc1 = Adc::new(peripherals.ADC1, adc1_config)
+        .unwrap()
+        .into_async();
 
     let delay = Delay::new();
 
     loop {
-        let adc1_value: u16 = adc1.read_oneshot(&mut pin1).await;
-        println!("ADC1 value: {}", adc1_value);
+        let adc1_value: u16 = adc1.read_oneshot(&mut pin1).await.unwrap();
+        log::info!("ADC1 value: {}", adc1_value);
         delay.delay_millis(1000);
     }
 }

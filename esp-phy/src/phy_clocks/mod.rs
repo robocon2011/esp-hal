@@ -5,6 +5,7 @@
 #[cfg_attr(esp32c6, path = "phy_clocks_ll_esp32c6.rs")]
 #[cfg_attr(esp32c61, path = "phy_clocks_ll_esp32c61.rs")]
 #[cfg_attr(esp32h2, path = "phy_clocks_ll_esp32h2.rs")]
+#[cfg_attr(esp32h4, path = "phy_clocks_ll_esp32h4.rs")]
 #[cfg_attr(esp32s2, path = "phy_clocks_ll_esp32s2.rs")]
 #[cfg_attr(esp32s3, path = "phy_clocks_ll_esp32s3.rs")]
 #[cfg_attr(esp32s31, path = "phy_clocks_ll_esp32s31.rs")]
@@ -20,7 +21,7 @@ pub(crate) fn enable_phy(enable: bool) {
 /// Without them, `phy_wakeup_init` on the ESP32-C61 stalls on every register access for about
 /// 11 ms. The previous state of the clocks is restored afterwards, because Wi-Fi and BLE own some
 /// of them.
-#[cfg(any(esp32c5, esp32c6, esp32c61))]
+#[cfg(any(esp32c5, esp32c6, esp32c61, esp32s31))]
 pub(crate) fn with_calibration_clocks<R>(f: impl FnOnce() -> R) -> R {
     use phy_clocks_ll::{CALIBRATION_CLK_CONF_MASK, CALIBRATION_CLK_CONF1_MASK};
 
@@ -48,7 +49,7 @@ pub(crate) fn with_calibration_clocks<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Runs `f`. On this chip, other code already keeps the clocks running that the PHY accesses.
-#[cfg(not(any(esp32c5, esp32c6, esp32c61)))]
+#[cfg(not(any(esp32c5, esp32c6, esp32c61, esp32s31)))]
 pub(crate) fn with_calibration_clocks<R>(f: impl FnOnce() -> R) -> R {
     f()
 }

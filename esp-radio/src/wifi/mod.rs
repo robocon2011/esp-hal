@@ -26,27 +26,71 @@
 //! * Station: 47 - 57k
 //! * Open Access Point: 53 - 63k
 //!
+//! During transfers, the driver holds additional RX and TX buffers, see
+//! [Wi-Fi performance considerations](#wi-fi-performance-considerations).
+//!
 //! ## Wi-Fi performance considerations
 //!
-//! The default configuration is quite conservative to reduce power and memory consumption.
+//! The driver buffer counts and the TX power follow ESP-IDF's defaults. Where ESP-IDF has a
+//! matching setting, the queue sizes do as well.
 //!
-//! There are a number of settings which influence the general performance (at the cost of memory
-//! usage).
+//! TCP throughput is limited by the socket buffers and the round-trip time: download is at most
+//! the socket RX buffer divided by the round-trip time, upload is at most the socket TX buffer
+//! divided by the round-trip time.
 //!
-//! Optimal settings are chip and applications specific. You can get inspiration from the [ESP-IDF examples](https://github.com/espressif/esp-idf/tree/release/v5.3/examples/wifi/iperf)
+//! - `ESP_RADIO_CONFIG_WIFI_MAX_BURST_SIZE` limits the TCP receive window that smoltcp advertises
+//!   to that many segments. The default, 0, advertises the whole socket RX buffer.
+//! - The peer can then send a full window at once. Received frames wait in the RX queue
+//!   (`rx_queue_size` in [ControllerConfig]), and a frame that arrives when the queue is full is
+//!   dropped. Keep the socket RX buffer at or below `rx_queue_size` segments (1452 bytes each with
+//!   the default MTU), or set `ESP_RADIO_CONFIG_WIFI_MAX_BURST_SIZE` to the RX queue size.
+//! - Each received frame waiting in the queue holds a driver RX buffer, and each frame in flight
+//!   holds a driver TX buffer. Dynamic buffers come from the heap (about 1.6 KB each), so a large
+//!   socket buffer increases the peak heap usage during transfers.
 //!
-//! Please note that the configuration keys are usually named slightly different and not all
-//! configuration keys apply.
+//! The Wi-Fi driver and the network stack run from flash through the instruction cache. On chips
+//! with a small cache, the flash speed can limit the throughput: on an ESP32-C3, QIO mode at 80 MHz
+//! instead of DIO increased the TCP upload rate by 50 to 80 %. Use QIO mode at 80 MHz if the flash
+//! chip and the board support it. The bootloader and the application image must use the same flash
+//! mode.
+//!
+//! Optimal settings are chip and application specific. You can get inspiration from the
+//! [ESP-IDF iperf example](https://github.com/espressif/esp-idf/tree/v6.1/examples/wifi/iperf).
+//! The configuration keys there are named differently, and not all of them apply.
+//!
+//! The Wi-Fi driver copies each TX frame into a buffer from the heap. If the heap has no free
+//! memory, the driver refuses the frame. By default, esp-radio keeps one refused frame and sends
+//! it again when a transmission ends. While Wi-Fi is initialized, this reserves
+//! `ESP_RADIO_CONFIG_WIFI_MTU` bytes on the heap. To save this RAM, set
+//! `ESP_RADIO_CONFIG_WIFI_TX_RETRY` to `false`. esp-radio then drops refused frames, and TCP must
+//! send the data again, which decreases the throughput. Applications with a large heap seldom have
+//! refused frames.
 //!
 //! ## Troubleshooting
 //!
 //! ### Connection failures on boards with a weak antenna or in a poor RF environment
 //!
-//! The default maximum TX power is 20 (5dBm) on the 0.25dBm scale. The optimal value is
-//! board-dependent: if connections are unreliable, try adjusting it via
-//! `WifiController::set_max_tx_power` (requires the `unstable` feature) using a value in the
-//! range [8, 84]. Note that values above roughly 65 (~16dBm) have been reported to cause
-//! authentication failures on some hardware, so setting it to the maximum is not always better.
+//! As in ESP-IDF, the maximum TX power is set by the PHY init data, which allows up to 20 dBm.
+//! The optimal value is board-dependent. Values above roughly 16 dBm have been reported to cause
+//! authentication failures on some hardware. If connections are unreliable, lower the maximum with
+//! `WifiController::set_max_tx_power` (requires the `unstable` feature). Its unit is 0.25 dBm and
+//! the range is [8, 84], so for example 64 is 16 dBm.
+#![cfg_attr(
+    feature = "unstable",
+    doc = "## Power saving
+
+The following options are available to reduce Wi-Fi power consumption:
+
+**Power Save Mode (PSM)** -- Using [`WifiController::set_power_saving`] to activate a
+[`PowerSaveMode`] allows the modem to turn off between beacon intervals. This is also known as
+modem sleep. Applications that send packets frequently may not see any benefit from this
+however."
+)]
+#![cfg_attr(
+    all(feature = "unstable", wifi_has_wifi6),
+    doc = "**Target Wake Time (TWT)** -- On Wi-Fi 6 (802.11ax) networks using [`WifiController::itwt_setup`] to negotiate
+an individual TWT can significantly lower power consumption, even at high transmit rates."
+)]
 
 use alloc::{borrow::ToOwned, collections::vec_deque::VecDeque, str, vec::Vec};
 use core::{
@@ -70,6 +114,9 @@ use procmacros::BuilderLite;
 
 #[cfg(wifi_softap_support)]
 use self::ap::AccessPointConfig;
+#[cfg(all(supports_modem_power_down, feature = "unstable"))]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable")))]
+pub use self::mac_bb::{RetentionMemory, RetentionStorage, install_retention_memory};
 pub(crate) use self::os_adapter::*;
 #[cfg(all(feature = "sniffer", feature = "unstable"))]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable")))]
@@ -80,11 +127,11 @@ use self::{
     private::PacketBuffer,
     scan::{
         AccessPointInfo,
+        FreeApListOnDrop,
         ScanConfig,
         ScanResults,
         ScanTypeConfig,
         convert_ap_info,
-        free_ap_list_on_drop,
     },
     sta::StationConfig,
     state::*,
@@ -111,6 +158,8 @@ unstable_module!(
     #[cfg(feature = "sniffer")]
     #[cfg_attr(docsrs, doc(cfg(feature = "sniffer")))]
     pub mod sniffer;
+    #[cfg(wifi_has_wifi6)]
+    pub mod twt;
 );
 
 pub mod scan;
@@ -118,7 +167,6 @@ pub mod sta;
 
 pub(crate) mod os_adapter;
 esp_hal::if_unstable_hal! {
-    #[cfg(not(esp32))]
     pub(crate) mod sleep;
 }
 pub(crate) mod state;
@@ -126,6 +174,9 @@ pub(crate) mod state;
 #[cfg(wifi_ftm_enable)]
 mod ftm_calibration;
 mod internal;
+#[cfg(all(supports_modem_power_down, feature = "unstable"))]
+#[cfg_attr(modem_retention = "regdma", path = "mac_bb_regdma.rs")]
+mod mac_bb;
 mod weak_overrides;
 
 const MTU: usize = esp_config_int!(usize, "ESP_RADIO_CONFIG_WIFI_MTU");
@@ -660,7 +711,7 @@ pub enum DisconnectReason {
     /// Transmission link establishment failed
     TransmissionLinkEstablishmentFailed,
     /// Alternative channel occupied
-    AlterativeChannelOccupied,
+    AlternativeChannelOccupied,
     /// Beacon timeout
     BeaconTimeout,
     /// No access point found
@@ -738,7 +789,7 @@ impl DisconnectReason {
             50 => Self::InvalidMde,
             51 => Self::InvalidFte,
             67 => Self::TransmissionLinkEstablishmentFailed,
-            68 => Self::AlterativeChannelOccupied,
+            68 => Self::AlternativeChannelOccupied,
             200 => Self::BeaconTimeout,
             201 => Self::NoAccessPointFound,
             202 => Self::AuthenticationFailed,
@@ -1116,6 +1167,20 @@ pub enum WifiError {
 
     /// Station still in disconnect status.
     NotConnected,
+
+    #[cfg_attr(
+        not(feature = "ieee802154"),
+        doc = "Wi-Fi is already in use, for example by an ESP-NOW or sniffer instance."
+    )]
+    #[cfg_attr(
+        feature = "ieee802154",
+        doc = "Wi-Fi is already in use, for example by an ESP-NOW or sniffer instance, or the radio is in use by IEEE 802.15.4."
+    )]
+    InUse,
+
+    /// A Target Wake Time (TWT) operation failed.
+    #[cfg(all(wifi_has_wifi6, feature = "unstable"))]
+    Twt(twt::Error),
 }
 
 impl WifiError {
@@ -1133,9 +1198,18 @@ impl WifiError {
             // are returned without any logging.
             ESP_ERR_NO_MEM => WifiError::OutOfMemory,
             ESP_ERR_INVALID_ARG => WifiError::InvalidArguments,
+            ESP_ERR_NOT_SUPPORTED => WifiError::Unsupported,
             ESP_ERR_WIFI_SSID => WifiError::InvalidSsid,
             ESP_ERR_WIFI_PASSWORD => WifiError::InvalidPassword,
             ESP_ERR_WIFI_NOT_CONNECT => WifiError::NotConnected,
+            #[cfg(all(wifi_has_wifi6, feature = "unstable"))]
+            ESP_ERR_WIFI_TWT_FULL => WifiError::Twt(twt::Error::Full),
+            #[cfg(all(wifi_has_wifi6, feature = "unstable"))]
+            ESP_ERR_WIFI_TWT_SETUP_TIMEOUT => WifiError::Twt(twt::Error::SetupTimeout),
+            #[cfg(all(wifi_has_wifi6, feature = "unstable"))]
+            ESP_ERR_WIFI_TWT_SETUP_TXFAIL => WifiError::Twt(twt::Error::SetupTxFail),
+            #[cfg(all(wifi_has_wifi6, feature = "unstable"))]
+            ESP_ERR_WIFI_TWT_SETUP_REJECT => WifiError::Twt(twt::Error::SetupRejected),
 
             // Known driver state-machine and timeout codes. These occur in
             // perfectly normal operation.
@@ -1235,6 +1309,9 @@ pub(crate) fn wifi_init(_wifi: crate::hal::peripherals::WIFI<'_>) -> Result<(), 
         #[cfg(soc_has_modem_syscon)]
         crate::radio_clocks::enable_wifi(true);
 
+        #[cfg(all(supports_modem_power_down, feature = "unstable"))]
+        mac_bb::init()?;
+
         Ok(())
     }
 }
@@ -1285,7 +1362,11 @@ fn wifi_deinit() -> Result<(), WifiError> {
         drop(packet);
     }
 
+    #[cfg(all(supports_modem_power_down, feature = "unstable"))]
+    mac_bb::stop_power_down()?;
     esp_wifi_result!(unsafe { esp_wifi_deinit_internal() })?;
+    #[cfg(all(supports_modem_power_down, feature = "unstable"))]
+    mac_bb::deinit();
     #[cfg(soc_has_modem_syscon)]
     crate::radio_clocks::enable_wifi(false);
     esp_wifi_result!(unsafe { esp_supplicant_deinit() })?;
@@ -1345,6 +1426,125 @@ fn decrement_inflight_counter() {
     );
 }
 
+#[cold]
+#[inline(never)]
+fn release_inflight_slot() {
+    decrement_inflight_counter();
+    // Without a frame in flight, no TX done callback wakes the network stack.
+    if WIFI_TX_INFLIGHT.load(Ordering::SeqCst) == 0 {
+        TRANSMIT_WAKER.wake();
+    }
+}
+
+#[cfg(wifi_tx_retry)]
+mod tx_retry {
+    use alloc::boxed::Box;
+
+    use portable_atomic::AtomicBool;
+
+    use super::*;
+
+    /// A frame that `esp_wifi_internal_tx` refused because the driver had no free memory.
+    pub(super) struct PendingTxFrame {
+        mode: InterfaceType,
+        len: usize,
+        data: Option<Box<[u8; MTU]>>,
+    }
+
+    impl PendingTxFrame {
+        pub(super) const fn new() -> Self {
+            Self {
+                mode: InterfaceType::Station,
+                len: 0,
+                data: None,
+            }
+        }
+    }
+
+    pub(super) fn init() -> Result<(), WifiError> {
+        state::locked(|state| {
+            let slot = &mut state.pending_tx.data;
+            if slot.is_none() {
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(MTU)
+                    .map_err(|_| WifiError::OutOfMemory)?;
+                buf.resize(MTU, 0);
+                *slot = buf.try_into().ok();
+            }
+            Ok(())
+        })
+    }
+
+    // True while a refused frame waits in `State::pending_tx`. Only code under `state::locked`
+    // writes it. The driver gets TX memory back when a transmission ends. While a frame waits, the
+    // TX path accepts no new frames, so the network stack keeps its data.
+    static PENDING: AtomicBool = AtomicBool::new(false);
+
+    /// Sends a frame. If the driver has no free memory, keeps the frame in `pending`.
+    ///
+    /// The caller must hold the `state::locked` lock.
+    pub(super) fn send_frame(pending: &mut PendingTxFrame, mode: InterfaceType, data: &mut [u8]) {
+        if send_data_locked(mode, data) {
+            return;
+        }
+
+        if !PENDING.load(Ordering::Relaxed)
+            && let Some(buf) = pending.data.as_deref_mut()
+            && let Some(dst) = buf.get_mut(..data.len())
+        {
+            pending.mode = mode;
+            pending.len = data.len();
+            dst.copy_from_slice(data);
+            PENDING.store(true, Ordering::Relaxed);
+        } else {
+            warn!("Dropping a TX frame, the driver has no free memory");
+        }
+
+        release_inflight_slot();
+    }
+
+    /// Sends the pending frame again. Returns `true` if no frame is pending after the call.
+    #[inline]
+    pub(super) fn send_pending_frame() -> bool {
+        if !PENDING.load(Ordering::Relaxed) {
+            return true;
+        }
+
+        try_send_pending_frame()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_send_pending_frame() -> bool {
+        state::locked(|state| {
+            if !PENDING.load(Ordering::Relaxed) {
+                return true;
+            }
+
+            let frame = &mut state.pending_tx;
+            let Some(buf) = frame.data.as_deref_mut() else {
+                PENDING.store(false, Ordering::Relaxed);
+                return true;
+            };
+
+            WIFI_TX_INFLIGHT.fetch_add(1, Ordering::SeqCst);
+            if send_data_locked(frame.mode, &mut buf[..frame.len.min(MTU)]) {
+                PENDING.store(false, Ordering::Relaxed);
+                true
+            } else {
+                release_inflight_slot();
+                false
+            }
+        })
+    }
+
+    /// The caller must hold the `state::locked` lock.
+    pub(super) fn deinit(pending: &mut PendingTxFrame) {
+        PENDING.store(false, Ordering::Relaxed);
+        pending.data = None;
+    }
+}
+
 #[ram]
 unsafe extern "C" fn esp_wifi_tx_done_cb(
     _ifidx: u8,
@@ -1378,6 +1578,8 @@ pub(crate) fn wifi_start_scan(
                     min: min.as_millis() as u32,
                     max: max.as_millis() as u32,
                 },
+                // 0 keeps the default set by `esp_wifi_set_scan_parameters` (120 ms) for
+                // passive-only channels.
                 passive: 0,
             },
             wifi_scan_type_t_WIFI_SCAN_TYPE_ACTIVE,
@@ -1496,6 +1698,11 @@ impl InterfaceType {
     }
 
     fn can_send(&self) -> bool {
+        #[cfg(wifi_tx_retry)]
+        if !tx_retry::send_pending_frame() {
+            return false;
+        }
+
         WIFI_TX_INFLIGHT.load(Ordering::SeqCst) < TX_QUEUE_SIZE.load(Ordering::Relaxed)
     }
 
@@ -1610,6 +1817,7 @@ pub(super) fn release(bit: u8) {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Interface {
     mode: InterfaceType,
+    xarxa_rx_buf: xarxa::RxBuf,
 }
 
 impl Interface {
@@ -1630,6 +1838,7 @@ impl Interface {
         if try_acquire(STA_BIT) {
             Some(Self {
                 mode: InterfaceType::Station,
+                xarxa_rx_buf: xarxa::RxBuf::EMPTY,
             })
         } else {
             None
@@ -1655,6 +1864,7 @@ impl Interface {
         if try_acquire(AP_BIT) {
             Some(Self {
                 mode: InterfaceType::AccessPoint,
+                xarxa_rx_buf: xarxa::RxBuf::EMPTY,
             })
         } else {
             None
@@ -2085,7 +2295,7 @@ impl WifiTxToken {
 
         let res = f(buffer);
 
-        esp_wifi_send_data(self.mode.interface(), buffer);
+        esp_wifi_send_data(self.mode, buffer);
 
         res
     }
@@ -2095,32 +2305,48 @@ impl WifiTxToken {
 // requiring a *mut ptr to the buffer Casting const to mut is instant UB, even
 // though in reality `esp_wifi_internal_tx` copies the buffer into its own
 // memory and does not modify
-pub(crate) fn esp_wifi_send_data(interface: wifi_interface_t, data: &mut [u8]) {
-    // `esp_wifi_internal_tx` will crash if wifi is uninitialized or de-inited
-
-    state::locked(|| {
-        // even checking for !Uninitialized would be enough to not crash
-        if (interface == wifi_interface_t_WIFI_IF_STA
-            && !matches!(station_state(), WifiStationState::Connected))
-            || (interface == wifi_interface_t_WIFI_IF_AP
-                && !matches!(access_point_state(), WifiAccessPointState::Started))
-        {
-            return;
-        }
-
-        trace!("sending... {} bytes", data.len());
-        dump_packet_info(data);
-
-        let len = data.len() as u16;
-        let ptr = data.as_mut_ptr().cast();
-
-        let res = unsafe { esp_wifi_internal_tx(interface, ptr, len) };
-
-        if res != include::ESP_OK as i32 {
-            warn!("esp_wifi_internal_tx returned error: {}", res);
-            decrement_inflight_counter();
+fn esp_wifi_send_data(mode: InterfaceType, data: &mut [u8]) {
+    state::locked(|_state| {
+        cfg_select! {
+            wifi_tx_retry => tx_retry::send_frame(&mut _state.pending_tx, mode, data),
+            _ => {
+                send_data_locked(mode, data);
+            }
         }
     })
+}
+
+/// Returns `false` if the driver refused the frame because it has no free memory. The frame then
+/// keeps its in-flight slot.
+///
+/// The caller must hold the `state::locked` lock.
+fn send_data_locked(mode: InterfaceType, data: &mut [u8]) -> bool {
+    // `esp_wifi_internal_tx` will crash if wifi is uninitialized or de-inited
+    if mode.link_state() != LinkState::Up {
+        release_inflight_slot();
+        return true;
+    }
+
+    trace!("sending... {} bytes", data.len());
+    dump_packet_info(data);
+
+    let len = data.len() as u16;
+    let ptr = data.as_mut_ptr().cast();
+
+    let res = unsafe { esp_wifi_internal_tx(mode.interface(), ptr, len) };
+
+    if res == include::ESP_OK as i32 {
+        return true;
+    }
+
+    #[cfg(wifi_tx_retry)]
+    if res == include::ESP_ERR_NO_MEM as i32 {
+        return false;
+    }
+
+    warn!("esp_wifi_internal_tx returned error: {}", res);
+    release_inflight_slot();
+    true
 }
 
 fn dump_packet_info(_buffer: &mut [u8]) {
@@ -2237,31 +2463,48 @@ pub(crate) mod embassy_02 {
 }
 
 pub(crate) mod xarxa {
+    use core::hash::{Hash, Hasher};
+
     use xarxa_driver::{
         Capabilities,
         Driver,
+        DriverBuf,
         HardwareAddress,
         LinkState,
         NotSupported,
-        PacketBuf,
-        config::PACKET_BUF_SIZE,
+        RxWanted,
     };
 
     use super::*;
 
-    /// The largest frame this driver can pass on to the stack.
+    /// The buffer from the `xarxa` stack that the next received frame is copied into.
     ///
-    /// The packet pool has a fixed buffer size, so a larger configured MTU cannot be used.
-    const XARXA_MTU: usize = if MTU < PACKET_BUF_SIZE {
-        MTU
-    } else {
-        PACKET_BUF_SIZE
-    };
+    /// It is not part of the identity of the [`Interface`], so it compares equal and hashes to
+    /// nothing.
+    #[derive(Debug)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    pub(crate) struct RxBuf(Option<DriverBuf>);
+
+    impl RxBuf {
+        pub(crate) const EMPTY: Self = Self(None);
+    }
+
+    impl PartialEq for RxBuf {
+        fn eq(&self, _other: &Self) -> bool {
+            true
+        }
+    }
+
+    impl Eq for RxBuf {}
+
+    impl Hash for RxBuf {
+        fn hash<H: Hasher>(&self, _state: &mut H) {}
+    }
 
     impl Driver for Interface {
         fn capabilities(&self) -> Capabilities {
             let mut caps = Capabilities::default();
-            caps.max_transmission_unit = XARXA_MTU;
+            caps.max_transmission_unit = MTU;
             caps
         }
 
@@ -2284,7 +2527,24 @@ pub(crate) mod xarxa {
             Ok(())
         }
 
-        fn receive(&mut self) -> Option<PacketBuf> {
+        fn rx_wanted(&mut self) -> RxWanted {
+            // Frames wait in the receive queue, so one buffer to copy the next frame into is
+            // enough.
+            let starved = self.xarxa_rx_buf.0.is_none();
+            RxWanted {
+                count: starved as usize,
+                starved,
+            }
+        }
+
+        fn rx_give(&mut self, buf: DriverBuf) {
+            self.xarxa_rx_buf.0 = Some(buf);
+        }
+
+        fn receive(&mut self) -> Option<DriverBuf> {
+            // Without a buffer, the frame stays in the queue until the stack gives one.
+            let buffer = self.xarxa_rx_buf.0.as_mut()?;
+
             // We handle the received data outside of the lock because PacketBuffer::drop must
             // not be called in a critical section. Dropping a PacketBuffer calls
             // `esp_wifi_internal_free_rx_buffer` which will try to lock an internal mutex. If
@@ -2295,35 +2555,32 @@ pub(crate) mod xarxa {
             let data = packet.as_slice_mut();
             dump_packet_info(data);
 
-            if data.len() > PACKET_BUF_SIZE {
+            if data.len() > buffer.capacity() {
                 warn!(
                     "Dropping a {} byte frame, the packet buffer holds {} bytes",
                     data.len(),
-                    PACKET_BUF_SIZE
+                    buffer.capacity()
                 );
                 return None;
             }
 
-            // The pool is shared with the rest of the stack and can be empty. Dropping the
-            // packet is the only option, the hardware does not hold it for us.
-            let mut buffer = PacketBuf::try_new()?;
             buffer.set_len(data.len());
             buffer.copy_from_slice(data);
 
-            Some(buffer)
+            self.xarxa_rx_buf.0.take()
         }
 
         fn can_transmit(&mut self) -> bool {
             self.mode.can_send() && self.mode.link_state() == super::LinkState::Up
         }
 
-        fn transmit(&mut self, mut buffer: PacketBuf) -> Result<(), PacketBuf> {
+        fn transmit(&mut self, mut buffer: DriverBuf) -> Result<(), DriverBuf> {
             if !self.can_transmit() {
                 return Err(buffer);
             }
 
             self.mode.increase_in_flight_counter();
-            esp_wifi_send_data(self.mode.interface(), &mut buffer);
+            esp_wifi_send_data(self.mode, &mut buffer);
 
             Ok(())
         }
@@ -2366,7 +2623,6 @@ pub(crate) fn apply_power_saving(ps: PowerSaveMode) -> Result<(), WifiError> {
         })
     })?;
     esp_hal::if_unstable_hal! {
-        #[cfg(not(esp32))]
         sleep::set_power_save(ps != PowerSaveMode::None);
     }
     Ok(())
@@ -2431,7 +2687,7 @@ impl OperatingClass {
 #[procmacros::doc_replace]
 /// Country information.
 ///
-/// Defaults to China (CN) with Operating Class "0".
+/// Defaults to "01" (world safe mode) with IEEE 802.11d enabled.
 ///
 /// To create a [`CountryInfo`] instance, use the `from` method first, then set additional
 /// properties using the builder methods.
@@ -2458,6 +2714,10 @@ pub struct CountryInfo {
     /// Operating class.
     #[builder_lite(unstable)]
     operating_class: OperatingClass,
+
+    /// Whether IEEE 802.11d is enabled. Disable it to find hidden access points on all channels.
+    #[builder_lite(unstable)]
+    ieee80211d_enabled: bool,
 }
 
 impl From<[u8; 2]> for CountryInfo {
@@ -2465,32 +2725,12 @@ impl From<[u8; 2]> for CountryInfo {
         Self {
             country,
             operating_class: OperatingClass::default(),
+            ieee80211d_enabled: true,
         }
     }
 }
 
 impl CountryInfo {
-    fn into_blob(self) -> wifi_country_t {
-        wifi_country_t {
-            cc: [
-                self.country[0],
-                self.country[1],
-                self.operating_class.into_code(),
-            ],
-            // TODO: these may be valid defaults, but they should be configurable.
-            schan: 1,
-            nchan: 13,
-            // This field is output-only: esp_wifi_set_country ignores it. The actual TX power
-            // is controlled exclusively via esp_wifi_set_max_tx_power after WiFi start.
-            // See: https://github.com/espressif/esp-idf/blob/20f5e18/components/esp_wifi/include/esp_wifi_types.h#L46
-            max_tx_power: 0,
-            policy: wifi_country_policy_t_WIFI_COUNTRY_POLICY_MANUAL,
-
-            #[cfg(wifi_has_5g)]
-            wifi_5g_channel_mask: 0,
-        }
-    }
-
     #[cfg_attr(not(feature = "unstable"), expect(dead_code))]
     fn try_from_c(info: &wifi_country_t) -> Option<Self> {
         let cc = &info.cc;
@@ -2499,11 +2739,16 @@ impl CountryInfo {
         Some(Self {
             country: [cc[0], cc[1]],
             operating_class,
+            ieee80211d_enabled: info.policy == wifi_country_policy_t_WIFI_COUNTRY_POLICY_AUTO,
         })
     }
 }
 
 /// Wi-Fi configuration.
+///
+/// The default country is `"01"` (world safe mode) with IEEE 802.11d enabled, which only allows
+/// channels that are permitted in all regions unless updated by a connected access point or
+/// configured explicitly.
 #[derive(Clone, BuilderLite, Debug, Hash, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
@@ -2513,9 +2758,17 @@ pub struct ControllerConfig {
     #[builder_lite(unstable)]
     country_info: CountryInfo,
     /// Size of the RX queue in frames.
+    ///
+    /// Received frames wait here until the network stack processes them. A frame that arrives
+    /// when the queue is full is dropped. Each queued frame holds a driver RX buffer, so a queue
+    /// longer than [`Self::dynamic_rx_buf_num`] gains nothing.
     #[builder_lite(unstable)]
     rx_queue_size: usize,
-    /// Size of the TX queue in frames.
+    /// Maximum number of TX frames in flight.
+    ///
+    /// Each frame in flight holds a driver TX buffer. Keep this at or below
+    /// [`Self::dynamic_tx_buf_num`] (or [`Self::static_tx_buf_num`] with static TX buffers),
+    /// otherwise the driver refuses frames and they are dropped.
     #[builder_lite(unstable)]
     tx_queue_size: usize,
 
@@ -2622,8 +2875,8 @@ pub struct ControllerConfig {
 impl Default for ControllerConfig {
     fn default() -> Self {
         Self {
-            rx_queue_size: 5,
-            tx_queue_size: 3,
+            rx_queue_size: 32,
+            tx_queue_size: 32,
 
             static_rx_buf_num: 10,
             dynamic_rx_buf_num: 32,
@@ -2643,7 +2896,7 @@ impl Default for ControllerConfig {
             espnow_max_encrypt_num: crate::sys::include::CONFIG_ESP_WIFI_ESPNOW_MAX_ENCRYPT_NUM
                 as _,
 
-            country_info: CountryInfo::from(*b"CN"),
+            country_info: CountryInfo::from(*b"01"),
 
             initial_config: Config::Station(StationConfig::default()),
         }
@@ -2652,11 +2905,21 @@ impl Default for ControllerConfig {
 
 impl ControllerConfig {
     fn validate(&self) {
-        if self.rx_ba_win as u16 >= self.dynamic_rx_buf_num {
-            warn!("RX BA window size should be less than the number of dynamic RX buffers.");
+        if self.rx_ba_win as u16 > self.dynamic_rx_buf_num {
+            warn!("RX BA window size should not be larger than the number of dynamic RX buffers.");
         }
-        if self.rx_ba_win as u16 >= 2 * (self.static_rx_buf_num as u16) {
-            warn!("RX BA window size should be less than twice the number of static RX buffers.");
+        if self.rx_ba_win as u16 > 2 * (self.static_rx_buf_num as u16) {
+            warn!(
+                "RX BA window size should not be larger than twice the number of static RX buffers."
+            );
+        }
+        let tx_buf_num = if crate::sys::include::CONFIG_ESP_WIFI_TX_BUFFER_TYPE == 0 {
+            self.static_tx_buf_num as usize
+        } else {
+            self.dynamic_tx_buf_num as usize
+        };
+        if self.tx_queue_size > tx_buf_num {
+            warn!("TX queue size should not exceed the number of TX buffers.");
         }
         if self.espnow_max_encrypt_num > TOTAL_HW_ENCRYPT_KEYS {
             warn!("ESP-NOW max encrypted peers should be at most the number of hardware keys.");
@@ -2673,17 +2936,9 @@ pub(crate) struct WifiRefGuard {
     _radio_guard: RadioRefGuard,
 }
 
-/// Wi-Fi refuses the unsafe sleeps itself, except on ESP32, which has no hardware TSF.
-fn wifi_radio_guard() -> RadioRefGuard {
-    cfg_select! {
-        esp32 => RadioRefGuard::new(),
-        _ => RadioRefGuard::without_wake_lock(),
-    }
-}
-
 impl Clone for WifiRefGuard {
     fn clone(&self) -> Self {
-        let _radio_guard = wifi_radio_guard();
+        let _radio_guard = RadioRefGuard::without_wake_lock();
         WIFI_REFCOUNT.increment(|| {});
         Self { _radio_guard }
     }
@@ -2692,17 +2947,22 @@ impl Clone for WifiRefGuard {
 impl Drop for WifiRefGuard {
     fn drop(&mut self) {
         WIFI_REFCOUNT.decrement(|| {
-            state::locked(|| {
+            state::locked(|_state| {
                 set_access_point_state(WifiAccessPointState::Uninitialized);
                 set_station_state(WifiStationState::Uninitialized);
+                #[cfg(wifi_tx_retry)]
+                tx_retry::deinit(&mut _state.pending_tx);
 
                 esp_hal::if_unstable_hal! {
-                    #[cfg(not(esp32))]
                     sleep::release_wake_source();
                 }
 
                 if let Err(e) = crate::wifi::wifi_deinit() {
                     warn!("Failed to cleanly deinit wifi: {:?}", e);
+                }
+
+                esp_hal::if_unstable_hal! {
+                    sleep::clear_sleep_lock();
                 }
 
                 #[cfg(rng_trng_supported)]
@@ -2711,6 +2971,9 @@ impl Drop for WifiRefGuard {
                         esp_hal::Internal::conjure()
                     });
                 }
+
+                #[cfg(feature = "ieee802154")]
+                crate::ExclusiveRadioGuard::release();
             })
         });
     }
@@ -2738,6 +3001,10 @@ impl<'d> WifiController<'d> {
             cfg(all(feature = "sniffer", feature = "unstable")) => "A sniffer instance is available through the controller's [`WifiController::sniffer()`] method.",
             _ => "",
         },
+        "ieee802154_in_use" => {
+            cfg(feature = "ieee802154") => "[`WifiError::InUse`] also while IEEE 802.15.4 is running, as their coexistence is not supported.",
+            _ => "",
+        },
     )]
     /// Create a Wi-Fi controller. The default initial configuration is
     /// [`Config::Station`]`(`[`StationConfig::default()`]`)`.
@@ -2750,10 +3017,9 @@ impl<'d> WifiController<'d> {
     /// # {esp_now}
     /// # {sniffer}
     ///
-    /// Make sure to **not** call this function while interrupts are disabled, or IEEE 802.15.4 is
-    /// currently in use.
+    /// Make sure to **not** call this function while interrupts are disabled.
     ///
-    /// ## Example
+    /// # Examples
     ///
     /// ```rust,no_run
     /// # {before_snippet}
@@ -2761,27 +3027,29 @@ impl<'d> WifiController<'d> {
     /// let sta = esp_radio::wifi::Interface::station();
     /// # {after_snippet}
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`WifiError::InUse`] when Wi-Fi is already in use, for example by an ESP-NOW or sniffer
+    /// instance from a dropped controller.
+    ///
+    /// # {ieee802154_in_use}
+    ///
+    /// Other [`WifiError`]s when the driver fails to initialize, or when applying the country
+    /// information or the initial configuration fails (see [`Self::set_config`]).
     pub fn new(
         device: crate::hal::peripherals::WIFI<'d>,
         config: ControllerConfig,
     ) -> Result<Self, WifiError> {
         config.validate();
 
-        event::enable_wifi_events(
-            WifiEvent::StationStart
-                | WifiEvent::StationStop
-                | WifiEvent::StationConnected
-                | WifiEvent::StationDisconnected
-                | WifiEvent::AccessPointStart
-                | WifiEvent::AccessPointStop
-                | WifiEvent::AccessPointStationConnected
-                | WifiEvent::AccessPointStationDisconnected
-                | WifiEvent::ScanDone,
-        );
+        let radio_guard = RadioRefGuard::without_wake_lock();
 
-        let radio_guard = wifi_radio_guard();
+        let first = WIFI_REFCOUNT.increment_if_unused(|| -> Result<(), WifiError> {
+            #[cfg(feature = "ieee802154")]
+            let exclusive_radio_guard =
+                crate::ExclusiveRadioGuard::try_new().ok_or(WifiError::InUse)?;
 
-        let first = WIFI_REFCOUNT.try_increment(|| -> Result<(), WifiError> {
             unsafe {
                 internal::G_CONFIG = wifi_init_config_t {
                     osi_funcs: (&raw const internal::__ESP_RADIO_G_WIFI_OSI_FUNCS).cast_mut(),
@@ -2825,13 +3093,14 @@ impl<'d> WifiController<'d> {
             #[cfg(wifi_softap_support)]
             DATA_QUEUE_RX_AP.with(|queue| queue.change_capacity(config.rx_queue_size))?;
             DATA_QUEUE_RX_STA.with(|queue| queue.change_capacity(config.rx_queue_size))?;
+            #[cfg(wifi_tx_retry)]
+            tx_retry::init()?;
 
             TX_QUEUE_SIZE.store(config.tx_queue_size, Ordering::Relaxed);
 
             crate::wifi::wifi_init(device)?;
 
             esp_hal::if_unstable_hal! {
-                #[cfg(not(esp32))]
                 sleep::claim_wake_source();
             }
 
@@ -2842,17 +3111,28 @@ impl<'d> WifiController<'d> {
                 };
             }
 
+            // Released by the last `WifiRefGuard`, once Wi-Fi is down.
+            #[cfg(feature = "ieee802154")]
+            core::mem::forget(exclusive_radio_guard);
+
             Ok(())
         })?;
 
         if !first {
-            warn!(
-                "Wi-Fi is already initialized; init-only ControllerConfig settings were ignored: \
-                 static_rx_buf_num, dynamic_rx_buf_num, static_tx_buf_num, dynamic_tx_buf_num, \
-                 rx_queue_size, tx_queue_size, rx_ba_win, espnow_max_encrypt_num, \
-                 ampdu_rx_enable, ampdu_tx_enable, amsdu_tx_enable"
-            );
+            return Err(WifiError::InUse);
         }
+
+        event::enable_wifi_events(
+            WifiEvent::StationStart
+                | WifiEvent::StationStop
+                | WifiEvent::StationConnected
+                | WifiEvent::StationDisconnected
+                | WifiEvent::AccessPointStart
+                | WifiEvent::AccessPointStop
+                | WifiEvent::AccessPointStationConnected
+                | WifiEvent::AccessPointStationDisconnected
+                | WifiEvent::ScanDone,
+        );
 
         let mut controller = WifiController {
             _guard: WifiRefGuard {
@@ -2866,9 +3146,6 @@ impl<'d> WifiController<'d> {
         controller.set_power_saving(PowerSaveMode::default())?;
 
         controller.set_config(&config.initial_config)?;
-
-        // Set a default TX power
-        esp_wifi_result!(unsafe { esp_wifi_set_max_tx_power(20) })?;
 
         Ok(controller)
     }
@@ -2991,9 +3268,19 @@ impl WifiController<'_> {
     }
 
     fn set_country_info(&mut self, country: &CountryInfo) -> Result<(), WifiError> {
+        // A zero operating class code terminates the string early, which the driver treats as
+        // "all environments".
+        let code = [
+            country.country[0],
+            country.country[1],
+            country.operating_class.into_code(),
+            0,
+        ];
         unsafe {
-            let country = country.into_blob();
-            esp_wifi_result!(esp_wifi_set_country(&country))?;
+            esp_wifi_result!(esp_wifi_set_country_code(
+                code.as_ptr().cast(),
+                country.ieee80211d_enabled
+            ))?;
         }
         Ok(())
     }
@@ -3091,12 +3378,9 @@ impl WifiController<'_> {
     /// If you don't intend to use Wi-Fi anymore at all consider tearing down
     /// Wi-Fi completely.
     ///
-    /// ## Errors
+    /// Changing the mode restarts Wi-Fi, which briefly pauses ESP-NOW and sniffer traffic.
     ///
-    /// If this function returns an error, the Wi-Fi mode is reset to `NULL` and
-    /// the controller is stopped.
-    ///
-    /// ## Example
+    /// # Examples
     ///
     /// ```rust,no_run
     /// # {before_snippet}
@@ -3113,11 +3397,28 @@ impl WifiController<'_> {
     ///
     /// controller.set_config(&station_config)?;
     /// # {after_snippet}
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`WifiError::InvalidArguments`] when the access point channel is not allowed in the
+    /// configured country (see [`ControllerConfig`]).
+    ///
+    /// On error, the Wi-Fi mode is reset to `NULL` and the controller is stopped. While an ESP-NOW
+    /// or sniffer instance is alive, Wi-Fi keeps running instead if it was running: a failed mode
+    /// change returns to the previous mode, and settings applied before the error stay in effect.
     pub fn set_config(&mut self, conf: &Config) -> Result<(), WifiError> {
         // We/the driver might have applied a partial configuration so we better disable
         // AccessPoint/Station just in case the caller ignores the error we return here -
-        // they will run into further errors this way.
-        struct ResetModeOnDrop;
+        // they will run into further errors this way. ESP-NOW and sniffer instances hold the
+        // other Wi-Fi references and need Wi-Fi running, so while they are alive, Wi-Fi starts
+        // again in the previous mode if this call stopped it.
+        struct ResetModeOnDrop {
+            /// The mode to restore, if this call stopped Wi-Fi to change it.
+            restore_mode: Option<wifi_mode_t>,
+            /// Whether promiscuous mode was on before this call stopped Wi-Fi.
+            promiscuous: bool,
+        }
         impl ResetModeOnDrop {
             /// Prevent resetting the Wi-Fi mode when the guard is dropped.
             fn defuse(self) {
@@ -3126,12 +3427,35 @@ impl WifiController<'_> {
         }
         impl Drop for ResetModeOnDrop {
             fn drop(&mut self) {
-                unsafe { esp_wifi_set_mode(wifi_mode_t_WIFI_MODE_NULL) };
-                unwrap!(WifiController::stop_impl());
+                if !WIFI_REFCOUNT.is_shared() {
+                    unsafe { esp_wifi_set_mode(wifi_mode_t_WIFI_MODE_NULL) };
+                    unwrap!(WifiController::stop_impl());
+                } else if let Some(mode) = self.restore_mode {
+                    esp_hal::if_unstable_hal! {
+                        sleep::set_station_only(mode == wifi_mode_t_WIFI_MODE_STA);
+                    }
+
+                    let restart =
+                        esp_wifi_result!(unsafe { esp_wifi_set_mode(mode) }).and_then(|()| {
+                            // The mode is only `NULL` if an earlier failed call stopped Wi-Fi.
+                            if mode != wifi_mode_t_WIFI_MODE_NULL {
+                                WifiController::start_impl()?;
+                                WifiController::restore_promiscuous(self.promiscuous)?;
+                                WifiController::apply_scan_defaults(mode)?;
+                            }
+                            Ok(())
+                        });
+                    if let Err(e) = restart {
+                        warn!("Failed to restart Wi-Fi for ESP-NOW/sniffer: {:?}", e);
+                    }
+                }
             }
         }
 
-        let reset_mode_on_error = ResetModeOnDrop;
+        let mut reset_mode_on_error = ResetModeOnDrop {
+            restore_mode: None,
+            promiscuous: false,
+        };
 
         conf.validate()?;
 
@@ -3148,8 +3472,13 @@ impl WifiController<'_> {
             Config::EapStation(_) => wifi_mode_t_WIFI_MODE_STA,
         };
 
-        if previous_mode != mode {
+        let restart = previous_mode != mode;
+        let mut promiscuous = false;
+        if restart {
+            esp_wifi_result!(unsafe { esp_wifi_get_promiscuous(&mut promiscuous) })?;
             Self::stop_impl()?;
+            reset_mode_on_error.restore_mode = Some(previous_mode);
+            reset_mode_on_error.promiscuous = promiscuous;
         }
 
         esp_wifi_result!(unsafe { esp_wifi_set_mode(mode) })?;
@@ -3179,16 +3508,15 @@ impl WifiController<'_> {
         }
 
         esp_hal::if_unstable_hal! {
-            #[cfg(not(esp32))]
             sleep::set_station_only(mode == wifi_mode_t_WIFI_MODE_STA);
         }
 
-        if previous_mode != mode {
-            set_access_point_state(WifiAccessPointState::Starting);
-            set_station_state(WifiStationState::Starting);
+        if restart {
+            Self::start_impl()?;
+            reset_mode_on_error.restore_mode = None;
+            Self::restore_promiscuous(promiscuous)?;
 
-            // `esp_wifi_start` is actually not async - i.e. we get the even before it returns
-            esp_wifi_result!(unsafe { esp_wifi_start() })?;
+            Self::apply_scan_defaults(mode)?;
         }
 
         reset_mode_on_error.defuse();
@@ -3307,13 +3635,48 @@ ignored."
 
     /// Set maximum transmitting power after WiFi start.
     ///
-    /// Power unit is 0.25dBm, range is [8, 84] corresponding to 2dBm - 20dBm. The default is
-    /// 20 (5dBm). Values above roughly 65 (~16dBm) have been reported to cause authentication
-    /// failures on some hardware. See the
+    /// Power unit is 0.25dBm, range is [8, 84] corresponding to 2dBm - 20dBm. Without a call, the
+    /// limit comes from the PHY init data (20 dBm), as in ESP-IDF. Values above roughly 65
+    /// (~16dBm) have been reported to cause authentication failures on some hardware. See the
     /// [module-level troubleshooting section](self#troubleshooting) for details.
     #[instability::unstable]
     pub fn set_max_tx_power(&mut self, power: i8) -> Result<(), WifiError> {
         esp_wifi_result!(unsafe { esp_wifi_set_max_tx_power(power) })
+    }
+
+    fn start_impl() -> Result<(), WifiError> {
+        set_access_point_state(WifiAccessPointState::Starting);
+        set_station_state(WifiStationState::Starting);
+
+        // `esp_wifi_start` is actually not async - i.e. we get the event before it returns
+        esp_wifi_result!(unsafe { esp_wifi_start() })
+    }
+
+    /// Turns promiscuous mode on again if it was on, because `esp_wifi_stop` turns it off.
+    fn restore_promiscuous(enabled: bool) -> Result<(), WifiError> {
+        if !enabled {
+            return Ok(());
+        }
+        esp_wifi_result!(unsafe { esp_wifi_set_promiscuous(true) })
+    }
+
+    /// Sets the defaults for all scans, including connect scans. Requires a started station.
+    fn apply_scan_defaults(mode: wifi_mode_t) -> Result<(), WifiError> {
+        if mode == wifi_mode_t_WIFI_MODE_AP {
+            return Ok(());
+        }
+
+        // `wifi_start_scan` only overrides the active or passive time for a single scan and
+        // the driver restores these defaults when a scan finishes.
+        let params = wifi_scan_default_params_t {
+            scan_time: wifi_scan_time_t {
+                active: wifi_active_scan_time_t { min: 0, max: 0 },
+                // Covers one typical beacon interval (102.4 ms).
+                passive: 120,
+            },
+            home_chan_dwell_time: 0,
+        };
+        esp_wifi_result!(unsafe { esp_wifi_set_scan_parameters(&params) })
     }
 
     fn stop_impl() -> Result<(), WifiError> {
@@ -3367,7 +3730,7 @@ ignored."
     #[procmacros::doc_replace]
     /// An async Wi-Fi network scan with caller-provided scanning options.
     ///
-    /// Scanning is not supported in AcessPoint-only mode.
+    /// Scanning is not supported in AccessPoint-only mode.
     ///
     /// ## Example
     ///
@@ -3394,7 +3757,7 @@ ignored."
         esp_wifi_result!(wifi_start_scan(false, *config))?;
 
         // Prevents memory leak if `scan_async`'s future is dropped.
-        let guard = free_ap_list_on_drop();
+        let guard = FreeApListOnDrop;
 
         loop {
             let event = subscriber.next_message_pure().await;
@@ -3408,7 +3771,7 @@ ignored."
             }
         }
 
-        guard.defuse();
+        core::mem::forget(guard);
 
         let limit = config.max.unwrap_or(usize::MAX);
         Ok(ScanResults::new(self)?.take(limit).collect::<Vec<_>>())
@@ -3698,12 +4061,22 @@ ignored."
             let mut current: wifi_config_t = core::mem::zeroed();
             if esp_wifi_get_config(wifi_interface_t_WIFI_IF_AP, &mut current)
                 == include::ESP_OK as i32
-                && current.ap == cfg.ap
+                && same_access_point_config(&current.ap, &cfg.ap)
             {
                 return Ok(());
             }
 
-            esp_wifi_result!(esp_wifi_set_config(wifi_interface_t_WIFI_IF_AP, &mut cfg))
+            esp_wifi_result!(esp_wifi_set_config(wifi_interface_t_WIFI_IF_AP, &mut cfg)).inspect_err(
+                |e| {
+                    if *e == WifiError::InvalidArguments {
+                        warn!(
+                            "The access point configuration was rejected. Channel {} might not be \
+                             allowed in the configured country, see `ControllerConfig::country_info`.",
+                            config.channel
+                        );
+                    }
+                },
+            )
         }
     }
 
@@ -3895,4 +4268,20 @@ ignored."
             Ok(())
         }
     }
+}
+
+/// Compares the fields that come from [`AccessPointConfig`]. The driver changes others in
+/// the configuration it stores (`sae_pwe_h2e`; `pmf_cfg` and `pairwise_cipher` for some
+/// authentication methods), so a comparison of the whole configuration never matches.
+#[cfg(wifi_softap_support)]
+fn same_access_point_config(current: &wifi_ap_config_t, new: &wifi_ap_config_t) -> bool {
+    current.ssid == new.ssid
+        && current.ssid_len == new.ssid_len
+        && current.password == new.password
+        && current.channel == new.channel
+        && current.authmode == new.authmode
+        && current.ssid_hidden == new.ssid_hidden
+        && current.max_connection == new.max_connection
+        && current.beacon_interval == new.beacon_interval
+        && current.dtim_period == new.dtim_period
 }

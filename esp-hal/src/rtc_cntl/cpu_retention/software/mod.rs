@@ -3,11 +3,13 @@
 //! esp-idf saves the CPU-domain device registers with plain loops, not with the PAU regdma engine
 //! (`esp32c6/sleep_cpu.c:237-341`).
 
-use core::{mem::offset_of, ptr, ptr::NonNull, slice};
+use core::{mem::offset_of, ptr, ptr::NonNull};
 
 use portable_atomic::{AtomicPtr, Ordering};
+use procmacros::ram;
 
 use crate::{
+    private::panic_free,
     rtc_cntl::{
         cpu_retention,
         sleep::{self, RtcSleepConfig},
@@ -28,8 +30,6 @@ use frames::chip::{
     PMUFUNC_JUST_WOKE,
 };
 
-// The rendezvous needs the IPC path, which `interrupt::ipc` gives to a
-// multi-core chip with the `rt` and the `unstable` features.
 #[cfg(all(multi_core, feature = "rt"))]
 pub(crate) mod rendezvous;
 
@@ -56,8 +56,17 @@ macro_rules! critical_regs_asm {
     // saves and restores register values that no later code can read.
     //
     // `.option arch, +f` only affects the assembler; `mstatus.FS` enables the unit.
+    //
+    // [`fpu_temporaries`] adds the caller-saved FPU registers when the frame must hold them.
+    (fpu, $($rest:tt)*) => {
+        fpu_temporaries!($($rest)*);
+    };
+
     (
-        fpu,
+        @fpu
+        temporaries_save: [$($temporaries_save:literal),* $(,)?],
+        temporaries_restore: [$($temporaries_restore:literal),* $(,)?],
+        temporaries_operands: [$($temporary:ident = const $temporary_value:expr),* $(,)?],
         save_extra: [$($save_extra:literal),* $(,)?],
         restore_extra: [$($restore_extra:literal),* $(,)?]
         $(, $operand:ident = const $value:expr)* $(,)?
@@ -69,24 +78,9 @@ macro_rules! critical_regs_asm {
                 "csrs mstatus, t2",
                 ".option push",
                 ".option arch, +f",
-                "fsw ft0, {fpu_ft0}(t0)",
-                "fsw ft1, {fpu_ft1}(t0)",
-                "fsw ft2, {fpu_ft2}(t0)",
-                "fsw ft3, {fpu_ft3}(t0)",
-                "fsw ft4, {fpu_ft4}(t0)",
-                "fsw ft5, {fpu_ft5}(t0)",
-                "fsw ft6, {fpu_ft6}(t0)",
-                "fsw ft7, {fpu_ft7}(t0)",
+                $($temporaries_save,)*
                 "fsw fs0, {fpu_fs0}(t0)",
                 "fsw fs1, {fpu_fs1}(t0)",
-                "fsw fa0, {fpu_fa0}(t0)",
-                "fsw fa1, {fpu_fa1}(t0)",
-                "fsw fa2, {fpu_fa2}(t0)",
-                "fsw fa3, {fpu_fa3}(t0)",
-                "fsw fa4, {fpu_fa4}(t0)",
-                "fsw fa5, {fpu_fa5}(t0)",
-                "fsw fa6, {fpu_fa6}(t0)",
-                "fsw fa7, {fpu_fa7}(t0)",
                 "fsw fs2, {fpu_fs2}(t0)",
                 "fsw fs3, {fpu_fs3}(t0)",
                 "fsw fs4, {fpu_fs4}(t0)",
@@ -97,10 +91,6 @@ macro_rules! critical_regs_asm {
                 "fsw fs9, {fpu_fs9}(t0)",
                 "fsw fs10, {fpu_fs10}(t0)",
                 "fsw fs11, {fpu_fs11}(t0)",
-                "fsw ft8, {fpu_ft8}(t0)",
-                "fsw ft9, {fpu_ft9}(t0)",
-                "fsw ft10, {fpu_ft10}(t0)",
-                "fsw ft11, {fpu_ft11}(t0)",
                 "csrr t2, fcsr",
                 "sw t2, {fpu_fcsr}(t0)",
                 ".option pop",
@@ -111,24 +101,9 @@ macro_rules! critical_regs_asm {
                 "csrs mstatus, t2",
                 ".option push",
                 ".option arch, +f",
-                "flw ft0, {fpu_ft0}(t0)",
-                "flw ft1, {fpu_ft1}(t0)",
-                "flw ft2, {fpu_ft2}(t0)",
-                "flw ft3, {fpu_ft3}(t0)",
-                "flw ft4, {fpu_ft4}(t0)",
-                "flw ft5, {fpu_ft5}(t0)",
-                "flw ft6, {fpu_ft6}(t0)",
-                "flw ft7, {fpu_ft7}(t0)",
+                $($temporaries_restore,)*
                 "flw fs0, {fpu_fs0}(t0)",
                 "flw fs1, {fpu_fs1}(t0)",
-                "flw fa0, {fpu_fa0}(t0)",
-                "flw fa1, {fpu_fa1}(t0)",
-                "flw fa2, {fpu_fa2}(t0)",
-                "flw fa3, {fpu_fa3}(t0)",
-                "flw fa4, {fpu_fa4}(t0)",
-                "flw fa5, {fpu_fa5}(t0)",
-                "flw fa6, {fpu_fa6}(t0)",
-                "flw fa7, {fpu_fa7}(t0)",
                 "flw fs2, {fpu_fs2}(t0)",
                 "flw fs3, {fpu_fs3}(t0)",
                 "flw fs4, {fpu_fs4}(t0)",
@@ -139,34 +114,15 @@ macro_rules! critical_regs_asm {
                 "flw fs9, {fpu_fs9}(t0)",
                 "flw fs10, {fpu_fs10}(t0)",
                 "flw fs11, {fpu_fs11}(t0)",
-                "flw ft8, {fpu_ft8}(t0)",
-                "flw ft9, {fpu_ft9}(t0)",
-                "flw ft10, {fpu_ft10}(t0)",
-                "flw ft11, {fpu_ft11}(t0)",
                 "lw t2, {fpu_fcsr}(t0)",
                 "csrw fcsr, t2",
                 ".option pop",
             ],
             $($operand = const $value,)*
+            $($temporary = const $temporary_value,)*
             fpu_enable = const 1 << 13,
-            fpu_ft0 = const offset_of!(CriticalSleepFrame, fpu_ft0),
-            fpu_ft1 = const offset_of!(CriticalSleepFrame, fpu_ft1),
-            fpu_ft2 = const offset_of!(CriticalSleepFrame, fpu_ft2),
-            fpu_ft3 = const offset_of!(CriticalSleepFrame, fpu_ft3),
-            fpu_ft4 = const offset_of!(CriticalSleepFrame, fpu_ft4),
-            fpu_ft5 = const offset_of!(CriticalSleepFrame, fpu_ft5),
-            fpu_ft6 = const offset_of!(CriticalSleepFrame, fpu_ft6),
-            fpu_ft7 = const offset_of!(CriticalSleepFrame, fpu_ft7),
             fpu_fs0 = const offset_of!(CriticalSleepFrame, fpu_fs0),
             fpu_fs1 = const offset_of!(CriticalSleepFrame, fpu_fs1),
-            fpu_fa0 = const offset_of!(CriticalSleepFrame, fpu_fa0),
-            fpu_fa1 = const offset_of!(CriticalSleepFrame, fpu_fa1),
-            fpu_fa2 = const offset_of!(CriticalSleepFrame, fpu_fa2),
-            fpu_fa3 = const offset_of!(CriticalSleepFrame, fpu_fa3),
-            fpu_fa4 = const offset_of!(CriticalSleepFrame, fpu_fa4),
-            fpu_fa5 = const offset_of!(CriticalSleepFrame, fpu_fa5),
-            fpu_fa6 = const offset_of!(CriticalSleepFrame, fpu_fa6),
-            fpu_fa7 = const offset_of!(CriticalSleepFrame, fpu_fa7),
             fpu_fs2 = const offset_of!(CriticalSleepFrame, fpu_fs2),
             fpu_fs3 = const offset_of!(CriticalSleepFrame, fpu_fs3),
             fpu_fs4 = const offset_of!(CriticalSleepFrame, fpu_fs4),
@@ -177,10 +133,6 @@ macro_rules! critical_regs_asm {
             fpu_fs9 = const offset_of!(CriticalSleepFrame, fpu_fs9),
             fpu_fs10 = const offset_of!(CriticalSleepFrame, fpu_fs10),
             fpu_fs11 = const offset_of!(CriticalSleepFrame, fpu_fs11),
-            fpu_ft8 = const offset_of!(CriticalSleepFrame, fpu_ft8),
-            fpu_ft9 = const offset_of!(CriticalSleepFrame, fpu_ft9),
-            fpu_ft10 = const offset_of!(CriticalSleepFrame, fpu_ft10),
-            fpu_ft11 = const offset_of!(CriticalSleepFrame, fpu_ft11),
             fpu_fcsr = const offset_of!(CriticalSleepFrame, fpu_fcsr),
         );
     };
@@ -199,18 +151,8 @@ macro_rules! critical_regs_asm {
                 sp = const offset_of!(CriticalSleepFrame, sp),
                 gp = const offset_of!(CriticalSleepFrame, gp),
                 tp = const offset_of!(CriticalSleepFrame, tp),
-                t1 = const offset_of!(CriticalSleepFrame, t1),
-                t2 = const offset_of!(CriticalSleepFrame, t2),
                 s0 = const offset_of!(CriticalSleepFrame, s0),
                 s1 = const offset_of!(CriticalSleepFrame, s1),
-                a0 = const offset_of!(CriticalSleepFrame, a0),
-                a1 = const offset_of!(CriticalSleepFrame, a1),
-                a2 = const offset_of!(CriticalSleepFrame, a2),
-                a3 = const offset_of!(CriticalSleepFrame, a3),
-                a4 = const offset_of!(CriticalSleepFrame, a4),
-                a5 = const offset_of!(CriticalSleepFrame, a5),
-                a6 = const offset_of!(CriticalSleepFrame, a6),
-                a7 = const offset_of!(CriticalSleepFrame, a7),
                 s2 = const offset_of!(CriticalSleepFrame, s2),
                 s3 = const offset_of!(CriticalSleepFrame, s3),
                 s4 = const offset_of!(CriticalSleepFrame, s4),
@@ -221,10 +163,6 @@ macro_rules! critical_regs_asm {
                 s9 = const offset_of!(CriticalSleepFrame, s9),
                 s10 = const offset_of!(CriticalSleepFrame, s10),
                 s11 = const offset_of!(CriticalSleepFrame, s11),
-                t3 = const offset_of!(CriticalSleepFrame, t3),
-                t4 = const offset_of!(CriticalSleepFrame, t4),
-                t5 = const offset_of!(CriticalSleepFrame, t5),
-                t6 = const offset_of!(CriticalSleepFrame, t6),
                 mstatus = const offset_of!(CriticalSleepFrame, mstatus),
                 mtvec = const offset_of!(CriticalSleepFrame, mtvec),
                 mcause = const offset_of!(CriticalSleepFrame, mcause),
@@ -246,31 +184,21 @@ macro_rules! critical_regs_asm {
         restore_extra: [$($restore_extra:literal),*],
         common: { $($common:tt)* }
     ) => {
-        #[unsafe(link_section = ".rwtext")]
+        #[crate::ram(unstable(checked))]
         #[unsafe(naked)]
         unsafe extern "C" fn critical_regs_save(
             _frame: *mut CriticalSleepFrame,
         ) -> *mut CriticalSleepFrame {
+            // The save must not write `mscratch`. An IPC request can run the sleep, and the IPC
+            // handler holds the interrupted `t0` there. A rejected sleep restores no CSR.
             core::arch::naked_asm!(
-                "csrw mscratch, t0",
                 "mv t0, a0",
                 "sw ra, {ra}(t0)",
                 "sw sp, {sp}(t0)",
                 "sw gp, {gp}(t0)",
                 "sw tp, {tp}(t0)",
-                "sw t1, {t1}(t0)",
-                "sw t2, {t2}(t0)",
                 "sw s0, {s0}(t0)",
                 "sw s1, {s1}(t0)",
-                "mv a0, t0",
-                "sw a0, {a0}(t0)",
-                "sw a1, {a1}(t0)",
-                "sw a2, {a2}(t0)",
-                "sw a3, {a3}(t0)",
-                "sw a4, {a4}(t0)",
-                "sw a5, {a5}(t0)",
-                "sw a6, {a6}(t0)",
-                "sw a7, {a7}(t0)",
                 "sw s2, {s2}(t0)",
                 "sw s3, {s3}(t0)",
                 "sw s4, {s4}(t0)",
@@ -281,10 +209,6 @@ macro_rules! critical_regs_asm {
                 "sw s9, {s9}(t0)",
                 "sw s10, {s10}(t0)",
                 "sw s11, {s11}(t0)",
-                "sw t3, {t3}(t0)",
-                "sw t4, {t4}(t0)",
-                "sw t5, {t5}(t0)",
-                "sw t6, {t6}(t0)",
                 "csrr t1, mstatus",
                 "sw t1, {mstatus}(t0)",
                 "csrr t2, mtvec",
@@ -305,18 +229,13 @@ macro_rules! critical_regs_asm {
                 "and t2, t1, t2",
                 "ori t2, t2, {going_to_sleep}",
                 "sw t2, {pmufunc}(t0)",
-                "mv t3, t0",
-                "csrr t0, mscratch",
-                "lw t1, {t1}(t3)",
-                "lw t2, {t2}(t3)",
-                "lw t3, {t3}(t3)",
                 "ret",
                 going_to_sleep = const PMUFUNC_GOING_TO_SLEEP,
                 $($common)*
             );
         }
 
-        #[unsafe(link_section = ".rwtext")]
+        #[crate::ram(unstable(checked))]
         #[unsafe(naked)]
         unsafe extern "C" fn critical_regs_restore() {
             core::arch::naked_asm!(
@@ -347,10 +266,6 @@ macro_rules! critical_regs_asm {
                 "csrw mcause, t1",
                 "lw t2, {mtval}(t0)",
                 "csrw mtval, t2",
-                "lw t6, {t6}(t0)",
-                "lw t5, {t5}(t0)",
-                "lw t4, {t4}(t0)",
-                "lw t3, {t3}(t0)",
                 "lw s11, {s11}(t0)",
                 "lw s10, {s10}(t0)",
                 "lw s9, {s9}(t0)",
@@ -361,32 +276,132 @@ macro_rules! critical_regs_asm {
                 "lw s4, {s4}(t0)",
                 "lw s3, {s3}(t0)",
                 "lw s2, {s2}(t0)",
-                "lw a7, {a7}(t0)",
-                "lw a6, {a6}(t0)",
-                "lw a5, {a5}(t0)",
-                "lw a4, {a4}(t0)",
-                "lw a3, {a3}(t0)",
-                "lw a2, {a2}(t0)",
-                "lw a1, {a1}(t0)",
-                "lw a0, {a0}(t0)",
                 "lw s1, {s1}(t0)",
                 "lw s0, {s0}(t0)",
-                "lw t2, {t2}(t0)",
-                "lw t1, {t1}(t0)",
                 "lw tp, {tp}(t0)",
                 "lw gp, {gp}(t0)",
                 "lw sp, {sp}(t0)",
                 "lw ra, {ra}(t0)",
-                "lw t0, {t0}(t0)",
+                // `a0` is not in the frame. This return still has to hand the frame address back.
+                "mv a0, t0",
                 "2:",
                 "ret",
-                t0 = const offset_of!(CriticalSleepFrame, t0),
                 just_woke = const PMUFUNC_JUST_WOKE,
                 critical_frame_ptr = sym CRITICAL_FRAME_PTR,
                 core_mask = const Cpu::COUNT - 1,
                 $($common)*
             );
         }
+    };
+}
+
+/// Emits an FPU frame shape, with the caller-saved FPU registers when the frame must hold them.
+///
+/// A sleep can run in an interrupt handler, the IPC handler among them. Each interrupt entry saves
+/// the interrupted integer registers on the stack. With `float-save-restore`, it saves the
+/// caller-saved FPU registers too. Without the feature, they stay in the FPU, which loses them in
+/// the sleep.
+#[cfg(all(
+    any(
+        cpu_retention_frame = "s31",
+        cpu_retention_frame = "h4",
+        cpu_retention_frame = "p4"
+    ),
+    feature = "rt",
+    feature = "float-save-restore"
+))]
+macro_rules! fpu_temporaries {
+    ($($rest:tt)*) => {
+        critical_regs_asm!(
+            @fpu
+            temporaries_save: [],
+            temporaries_restore: [],
+            temporaries_operands: [],
+            $($rest)*
+        );
+    };
+}
+
+#[cfg(all(
+    any(
+        cpu_retention_frame = "s31",
+        cpu_retention_frame = "h4",
+        cpu_retention_frame = "p4"
+    ),
+    not(all(feature = "rt", feature = "float-save-restore"))
+))]
+macro_rules! fpu_temporaries {
+    ($($rest:tt)*) => {
+        critical_regs_asm!(
+            @fpu
+            temporaries_save: [
+                "fsw ft0, {fpu_ft0}(t0)",
+                "fsw ft1, {fpu_ft1}(t0)",
+                "fsw ft2, {fpu_ft2}(t0)",
+                "fsw ft3, {fpu_ft3}(t0)",
+                "fsw ft4, {fpu_ft4}(t0)",
+                "fsw ft5, {fpu_ft5}(t0)",
+                "fsw ft6, {fpu_ft6}(t0)",
+                "fsw ft7, {fpu_ft7}(t0)",
+                "fsw ft8, {fpu_ft8}(t0)",
+                "fsw ft9, {fpu_ft9}(t0)",
+                "fsw ft10, {fpu_ft10}(t0)",
+                "fsw ft11, {fpu_ft11}(t0)",
+                "fsw fa0, {fpu_fa0}(t0)",
+                "fsw fa1, {fpu_fa1}(t0)",
+                "fsw fa2, {fpu_fa2}(t0)",
+                "fsw fa3, {fpu_fa3}(t0)",
+                "fsw fa4, {fpu_fa4}(t0)",
+                "fsw fa5, {fpu_fa5}(t0)",
+                "fsw fa6, {fpu_fa6}(t0)",
+                "fsw fa7, {fpu_fa7}(t0)",
+            ],
+            temporaries_restore: [
+                "flw ft0, {fpu_ft0}(t0)",
+                "flw ft1, {fpu_ft1}(t0)",
+                "flw ft2, {fpu_ft2}(t0)",
+                "flw ft3, {fpu_ft3}(t0)",
+                "flw ft4, {fpu_ft4}(t0)",
+                "flw ft5, {fpu_ft5}(t0)",
+                "flw ft6, {fpu_ft6}(t0)",
+                "flw ft7, {fpu_ft7}(t0)",
+                "flw ft8, {fpu_ft8}(t0)",
+                "flw ft9, {fpu_ft9}(t0)",
+                "flw ft10, {fpu_ft10}(t0)",
+                "flw ft11, {fpu_ft11}(t0)",
+                "flw fa0, {fpu_fa0}(t0)",
+                "flw fa1, {fpu_fa1}(t0)",
+                "flw fa2, {fpu_fa2}(t0)",
+                "flw fa3, {fpu_fa3}(t0)",
+                "flw fa4, {fpu_fa4}(t0)",
+                "flw fa5, {fpu_fa5}(t0)",
+                "flw fa6, {fpu_fa6}(t0)",
+                "flw fa7, {fpu_fa7}(t0)",
+            ],
+            temporaries_operands: [
+                fpu_ft0 = const offset_of!(CriticalSleepFrame, fpu_ft0),
+                fpu_ft1 = const offset_of!(CriticalSleepFrame, fpu_ft1),
+                fpu_ft2 = const offset_of!(CriticalSleepFrame, fpu_ft2),
+                fpu_ft3 = const offset_of!(CriticalSleepFrame, fpu_ft3),
+                fpu_ft4 = const offset_of!(CriticalSleepFrame, fpu_ft4),
+                fpu_ft5 = const offset_of!(CriticalSleepFrame, fpu_ft5),
+                fpu_ft6 = const offset_of!(CriticalSleepFrame, fpu_ft6),
+                fpu_ft7 = const offset_of!(CriticalSleepFrame, fpu_ft7),
+                fpu_ft8 = const offset_of!(CriticalSleepFrame, fpu_ft8),
+                fpu_ft9 = const offset_of!(CriticalSleepFrame, fpu_ft9),
+                fpu_ft10 = const offset_of!(CriticalSleepFrame, fpu_ft10),
+                fpu_ft11 = const offset_of!(CriticalSleepFrame, fpu_ft11),
+                fpu_fa0 = const offset_of!(CriticalSleepFrame, fpu_fa0),
+                fpu_fa1 = const offset_of!(CriticalSleepFrame, fpu_fa1),
+                fpu_fa2 = const offset_of!(CriticalSleepFrame, fpu_fa2),
+                fpu_fa3 = const offset_of!(CriticalSleepFrame, fpu_fa3),
+                fpu_fa4 = const offset_of!(CriticalSleepFrame, fpu_fa4),
+                fpu_fa5 = const offset_of!(CriticalSleepFrame, fpu_fa5),
+                fpu_fa6 = const offset_of!(CriticalSleepFrame, fpu_fa6),
+                fpu_fa7 = const offset_of!(CriticalSleepFrame, fpu_fa7),
+            ],
+            $($rest)*
+        );
     };
 }
 
@@ -403,8 +418,8 @@ critical_regs_asm!(
     mintthresh_csr = const 0x347,
 );
 
-// The S31 critical frame also holds the interrupt threshold and the FPU.
-#[cfg(cpu_retention_frame = "s31")]
+// The S31 and H4 critical frames also hold the interrupt threshold and the FPU.
+#[cfg(any(cpu_retention_frame = "s31", cpu_retention_frame = "h4"))]
 critical_regs_asm!(
     fpu,
     save_extra: ["csrr t2, {mintthresh_csr}", "sw t2, {mintthresh}(t0)"],
@@ -443,51 +458,55 @@ pub(crate) struct CoreRetentionContext {
 }
 
 impl CoreRetentionContext {
-    #[crate::ram]
+    #[inline(always)]
     pub(crate) fn new(buffer: *mut u8, core: usize) -> Self {
-        // SAFETY: `install_cpu_retention_memory` checked the buffer against the size of every
-        // block.
-        let buffer = unsafe { buffer.add(core * BLOCK_SIZE) };
+        // `install_cpu_retention_memory` checks the buffer size for every block. The arithmetic
+        // wraps, because the overflow panic path is in flash.
+        let buffer = buffer.wrapping_add(core.wrapping_mul(BLOCK_SIZE));
         Self { buffer, core }
     }
 
-    #[crate::ram]
+    #[inline(always)]
     pub(crate) fn device_frame(&mut self) -> &mut [u32] {
+        // With debug assertions, `slice::from_raw_parts_mut` checks the pointer, and the panic
+        // path is in flash.
         // SAFETY: the buffer is installed and sized for this chip.
         unsafe {
-            slice::from_raw_parts_mut(
-                self.buffer.add(DEVICE_REGIONS_OFFSET) as *mut u32,
+            &mut *ptr::slice_from_raw_parts_mut(
+                self.buffer.wrapping_add(DEVICE_REGIONS_OFFSET) as *mut u32,
                 DEVICE_REGION_WORDS,
             )
         }
     }
 
-    #[crate::ram]
+    #[inline(always)]
     pub(crate) fn non_critical(&self) -> *mut NonCriticalSleepFrame {
-        // SAFETY: the buffer is installed and sized for this chip.
-        unsafe { self.buffer.add(NON_CRITICAL_FRAME_OFFSET) as *mut NonCriticalSleepFrame }
+        self.buffer.wrapping_add(NON_CRITICAL_FRAME_OFFSET) as *mut NonCriticalSleepFrame
     }
 
-    #[crate::ram]
+    #[inline(always)]
     pub(crate) fn critical(&self) -> *mut CriticalSleepFrame {
-        // SAFETY: the buffer is installed and sized for this chip.
-        unsafe { self.buffer.add(CRITICAL_FRAME_OFFSET) as *mut CriticalSleepFrame }
+        self.buffer.wrapping_add(CRITICAL_FRAME_OFFSET) as *mut CriticalSleepFrame
     }
 }
 
 /// Saves the device registers and the non-critical frame.
-#[crate::ram]
+#[ram(unstable(checked))]
 pub(crate) fn save_pre_critical(ctx: &mut CoreRetentionContext) {
     device_regs::save(&regions(), ctx.device_frame());
     // SAFETY: the buffer is installed and sized for this chip.
-    unsafe { ctx.non_critical().as_mut().unwrap().save() };
+    unsafe { (*ctx.non_critical()).save() };
 }
 
 /// Saves the critical frame and returns its pointer.
-#[crate::ram]
+#[ram(unstable(checked))]
 pub(crate) fn save_critical_frame(ctx: &CoreRetentionContext) -> *mut CriticalSleepFrame {
     let critical = ctx.critical();
-    CRITICAL_FRAME_PTR[ctx.core].store(critical, Ordering::Release);
+    // The bounds check of an index has a panic path in flash, so the code uses `get`. `ctx.core`
+    // is always in range.
+    if let Some(slot) = CRITICAL_FRAME_PTR.get(ctx.core) {
+        slot.store(critical, Ordering::Release);
+    }
     // This call returns twice. It returns here after it saved the frame, and again from the wake
     // stub, with every register of the frame back in place.
     unsafe { critical_regs_save(critical) }
@@ -498,13 +517,12 @@ pub(crate) fn save_critical_frame(ctx: &CoreRetentionContext) -> *mut CriticalSl
 /// The caller must run with interrupts disabled on this core. [`LowPower::sleep_light`] holds that
 /// state for the whole sleep path.
 ///
-/// `enter_sleep` requests the sleep. `wait` blocks until the hardware reports the result.
+/// `saved` is the state that [`RtcSleepConfig::start_sleep`] returned. A wake returns through the
+/// saved frame with every register back in place, so `saved` is still valid on that path.
 ///
-/// esp-idf does not write back or invalidate the cache on this chip. It saves and restores the
-/// cache configuration registers in the device-region frame instead
-/// (`esp32c6/sleep_cpu.c:317-341`).
-#[crate::ram]
-pub(crate) fn sleep_retained(buffer: *mut u8, enter_sleep: fn() -> bool) -> bool {
+/// The caller suspends the caches before the call. This function does not invalidate the caches.
+#[ram(unstable(checked))]
+pub(crate) fn sleep_retained(buffer: *mut u8, saved: &sleep::SavedState) -> bool {
     let core = system::raw_core();
     let mut ctx = CoreRetentionContext::new(buffer, core);
     save_pre_critical(&mut ctx);
@@ -512,15 +530,19 @@ pub(crate) fn sleep_retained(buffer: *mut u8, enter_sleep: fn() -> bool) -> bool
 
     // The wake stub writes this word while the compiler believes that nothing did.
     // SAFETY: `save_critical_frame` returns the frame pointer that it was given.
-    let pmufunc = unsafe { ptr::read_volatile(&raw const (*frame).pmufunc) };
+    let pmufunc = unsafe { panic_free::load_word(&raw const (*frame).pmufunc) };
     let rejected = if pmufunc & 3 == PMUFUNC_GOING_TO_SLEEP {
         arm_wake_stub();
-        enter_sleep()
+        sleep::pmu_sleep_start(saved)
     } else {
-        // The wake holds the APP CPU in reset. A core that waits in the rendezvous comes back
-        // through the wake stub once it runs again.
+        // `pmu_sleep_finish` must run after the critical restore and before the non-critical
+        // restore.
+        // See <https://github.com/espressif/esp-idf/blob/383dda6c182/components/esp_hw_support/lowpower/port/esp32s31/sleep_cpu.c#L333>.
+        sleep::pmu_sleep_finish(saved);
+        // The wake holds the APP CPU in reset. A core that saved itself comes back through the
+        // wake stub once it runs again.
         #[cfg(all(multi_core, feature = "rt"))]
-        if rendezvous::helper_saved() {
+        if rendezvous::app_cpu_saved() {
             crate::soc::cpu_control::restart_core1_after_wake();
         }
         false
@@ -532,7 +554,7 @@ pub(crate) fn sleep_retained(buffer: *mut u8, enter_sleep: fn() -> bool) -> bool
     // (`esp32c6/sleep_cpu.c:331-341`).
     if !rejected {
         // SAFETY: the frame was filled on this path before the sleep.
-        unsafe { ctx.non_critical().as_mut().unwrap().restore() };
+        unsafe { (*ctx.non_critical()).restore() };
         device_regs::restore(&regions(), &*ctx.device_frame());
     }
 
@@ -622,6 +644,18 @@ saved_region_map! {
     { CLINT, [mtime()], 2 },
 }
 
+#[cfg(esp32h4)]
+saved_region_map! {
+    { CACHE, [l1_icache_ctrl()], 2 },
+    { CACHE, [l1_cache_wrap_around_ctrl()], 1 },
+    { CLIC, [int_config()], 3 },
+    { CLIC, [int_ip(0)], 48 },
+    { CLINT, [msip()], 1 },
+    { CLINT, [mtimecmp()], 2 },
+    { CLINT, [mtimectl()], 1 },
+    { CLINT, [mtime()], 2 },
+}
+
 #[cfg(esp32p4)]
 saved_region_map! {
     { CLIC, [int_config()], 3 },
@@ -654,8 +688,8 @@ pub(crate) const BUFFER_SIZE: usize = BLOCK_SIZE * Cpu::COUNT;
 /// The bit is written and not only set, so that a configuration from [`RtcSleepConfig::deep`]
 /// cannot carry a power-down into a light sleep that has no retention memory.
 ///
-/// A second running core must save itself, so the power-down also needs the rendezvous. The sleep
-/// path engages it before this call, and does not get here if the other core stays out.
+/// A second running core must save itself too. The sleep path lets the parked core do that, after
+/// this call.
 #[cfg(feature = "rt")]
 pub(crate) fn configure_cpu_retention(config: &mut RtcSleepConfig, buffer: Option<NonNull<u8>>) {
     config.pd_flags.set_pd_cpu(buffer.is_some());
@@ -666,16 +700,23 @@ pub(crate) fn configure_cpu_retention(config: &mut RtcSleepConfig, buffer: Optio
 /// The retained path returns twice, so it owns the request and the wait. A sleep that keeps the
 /// domain powered needs no frames, and it must not write them back: the registers still hold what
 /// a save would have read, and a restore repeats side effects such as an interrupt claim.
-#[crate::ram]
+///
+/// A light sleep suspends the caches and turns off the branch predictor. The caches and the
+/// predictor stay off from before the sleep request until the end of the restore. In that time,
+/// code must not run from flash or access PSRAM.
+/// See <https://github.com/espressif/esp-idf/blob/383dda6c182/components/esp_hw_support/sleep_cache.c#L24-L53>.
+#[ram(unstable(checked))]
 pub(crate) fn enter_sleep_with_retention(
     config: &RtcSleepConfig,
+    saved: &sleep::SavedState,
     buffer: Option<NonNull<u8>>,
 ) -> bool {
-    match buffer.filter(|_| config.pd_flags.pd_cpu()) {
-        Some(buffer) => {
-            cpu_retention::sleep_retained(buffer.as_ptr(), sleep::pmu_common::request_sleep)
-        }
-        None => config.enter_sleep(),
+    let retained = buffer.filter(|_| config.pd_flags.pd_cpu());
+    let _cache = (!config.is_deep_sleep()).then(crate::soc::cache::CacheGuard::suspend);
+
+    match retained {
+        Some(buffer) => cpu_retention::sleep_retained(buffer.as_ptr(), saved),
+        None => config.enter_sleep(saved),
     }
 }
 

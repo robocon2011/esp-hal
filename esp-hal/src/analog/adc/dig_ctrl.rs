@@ -17,7 +17,7 @@ use core::{
 use procmacros::handler;
 
 pub use self::calibration::*;
-use super::{AdcConfig, Attenuation};
+use super::{AdcConfig, Attenuation, Error};
 use crate::{
     Async,
     Blocking,
@@ -39,22 +39,7 @@ mod calibration;
 // https://github.com/espressif/esp-idf/blob/903af13e8/components/soc/esp32h2/include/soc/regi2c_saradc.h
 const ADC_VAL_MASK: u16 = 0xfff;
 
-// The number of analog IO pins, and in turn the number of attentuations,
-// depends on which chip is being used
-cfg_select! {
-    esp32c6 => {
-        pub(super) const NUM_ATTENS: usize = 7;
-    }
-    esp32c5 => {
-        pub(super) const NUM_ATTENS: usize = 6;
-    }
-    esp32c61 => {
-        pub(super) const NUM_ATTENS: usize = 4;
-    }
-    _ => {
-        pub(super) const NUM_ATTENS: usize = 5;
-    }
-}
+pub(super) const NUM_ATTENS: usize = property!("adc.channel_count");
 
 impl<ADCX> AdcConfig<ADCX>
 where
@@ -124,39 +109,23 @@ fn init_hardware() {
 
     let (div_num, div_b, div_a) = DIV;
 
-    // The ESP32-C2 and ESP32-C3 keep the divider in the ADC itself, and only support APB as the
-    // source. The other chips take the PLL output via the PCR - 80 MHz, or 96 MHz on the
-    // ESP32-H2.
-    #[cfg(any(esp32c2, esp32c3))]
+    // The ESP32-C2 and ESP32-C3 keep the divider in the ADC itself; the other chips configure
+    // it in PCR. See `adc_ll_digi_controller_clk_div`.
+    #[cfg(not(adc_pcr_clock))]
     APB_SARADC::regs().clkm_conf().modify(|_, w| unsafe {
-        w.clk_sel().bits(2);
         w.clkm_div_num().bits(div_num);
         w.clkm_div_b().bits(div_b);
         w.clkm_div_a().bits(div_a)
     });
 
-    #[cfg(not(any(esp32c2, esp32c3)))]
-    {
-        // The PLL is source 1 on the ESP32-C6 and ESP32-H2, but source 2 on the ESP32-C5 and
-        // ESP32-C61 - there, 1 selects the imprecise RC_FAST oscillator instead.
-        #[cfg(any(esp32c5, esp32c61))]
-        const PLL: u8 = 2;
-        #[cfg(not(any(esp32c5, esp32c61)))]
-        const PLL: u8 = 1;
-
-        // The peripheral guard only enables the bus clock (`saradc_reg_clk_en`); the
-        // controller runs off a separate function clock that has to be enabled here.
-        // See `adc_ll_enable_func_clock`.
-        crate::peripherals::PCR::regs()
-            .saradc_clkm_conf()
-            .modify(|_, w| unsafe {
-                w.saradc_clkm_en().set_bit();
-                w.saradc_clkm_sel().bits(PLL);
-                w.saradc_clkm_div_num().bits(div_num);
-                w.saradc_clkm_div_b().bits(div_b);
-                w.saradc_clkm_div_a().bits(div_a)
-            });
-    }
+    #[cfg(adc_pcr_clock)]
+    crate::peripherals::PCR::regs()
+        .saradc_clkm_conf()
+        .modify(|_, w| unsafe {
+            w.saradc_clkm_div_num().bits(div_num);
+            w.saradc_clkm_div_b().bits(div_b);
+            w.saradc_clkm_div_a().bits(div_a)
+        });
 
     APB_SARADC::regs().ctrl().modify(|_, w| unsafe {
         // Conversions are triggered through `onetime_start`, so the software start of the
@@ -165,40 +134,38 @@ fn init_hardware() {
         w.start_force().clear_bit();
         w.start().clear_bit();
         w.sar_clk_gated().set_bit();
-        #[cfg(not(any(esp32c5, esp32c61, esp32h2)))]
+        #[cfg(not(adc_pcr_sar_clk_div))]
         w.sar_clk_div().bits(1);
         w.xpd_sar_force().bits(0b11)
     });
 
     // The ESP32-C5, ESP32-C61, and ESP32-H2 configure the divider in PCR.
     // See `adc_ll_digi_set_clk_div`.
-    #[cfg(any(esp32c5, esp32c61, esp32h2))]
+    #[cfg(adc_pcr_sar_clk_div)]
     crate::peripherals::PCR::regs()
         .sar_clk_div()
         .modify(|_, w| unsafe { w.sar1_clk_div_num().bits(1) });
 }
 
-/// Keeps the PLL output that `init_hardware` selects as the controller clock running.
-///
-/// Nothing else necessarily requests that clock, and the bootloader may leave it gated.
 struct FunctionClockGuard;
 
 impl FunctionClockGuard {
     fn new() -> Self {
-        #[cfg(any(esp32c5, esp32c6, esp32c61))]
-        crate::clock::ll::ClockTree::with(crate::clock::ll::request_pll_f80m);
-        #[cfg(esp32h2)]
-        crate::clock::ll::ClockTree::with(crate::clock::ll::request_pll_f96m_clk);
+        crate::clock::ll::ClockTree::with(|clocks| {
+            #[cfg(soc_clock_node_adc_function_clock_is_configurable)]
+            crate::clock::ll::AdcInstance::ApbSaradc
+                .configure_function_clock(clocks, Default::default());
+            crate::clock::ll::AdcInstance::ApbSaradc.request_function_clock(clocks);
+        });
         Self
     }
 }
 
 impl Drop for FunctionClockGuard {
     fn drop(&mut self) {
-        #[cfg(any(esp32c5, esp32c6, esp32c61))]
-        crate::clock::ll::ClockTree::with(crate::clock::ll::release_pll_f80m);
-        #[cfg(esp32h2)]
-        crate::clock::ll::ClockTree::with(crate::clock::ll::release_pll_f96m_clk);
+        crate::clock::ll::ClockTree::with(|clocks| {
+            crate::clock::ll::AdcInstance::ApbSaradc.release_function_clock(clocks);
+        });
     }
 }
 
@@ -215,7 +182,7 @@ impl Drop for FunctionClockGuard {
 struct SarPowerGuard;
 
 cfg_select! {
-    any(esp32c5, esp32c6, esp32c61, esp32h2) => {
+    adc_sar_power_override => {
         static SAR_POWER_REFS: esp_sync::NonReentrantMutex<u8> =
             esp_sync::NonReentrantMutex::new(0);
 
@@ -451,10 +418,35 @@ pub struct Adc<'d, ADCX, Dm: crate::DriverMode> {
     /// Hardware calibration code per attenuation, indexed by [`Attenuation`].
     init_codes: [u16; super::ATTENUATION_COUNT],
     active_channel: Option<u8>,
-    _guard: GenericPeripheralGuard<{ Peripheral::ApbSarAdc as u8 }>,
     _clock: FunctionClockGuard,
+    _guard: GenericPeripheralGuard<{ Peripheral::ApbSarAdc as u8 }>,
     sar_power: SarPowerGuard,
     _phantom: PhantomData<(Dm, &'d mut ())>,
+}
+
+impl<'d, ADCX, Dm> Adc<'d, ADCX, Dm>
+where
+    ADCX: RegisterAccess + 'd,
+    Dm: crate::DriverMode,
+{
+    // Validate the channel before modifying ADC registers.
+    // The calibration init code depends on the channel's attenuation.
+    fn start_sample<PIN, CS>(&mut self, pin: &mut super::AdcPin<PIN, ADCX, CS>) -> Result<(), Error>
+    where
+        PIN: super::AdcChannel,
+        CS: super::AdcCalScheme<ADCX>,
+    {
+        let channel = pin.pin.adc_channel();
+        let attenuation = super::channel_attenuation(&self.attenuations, channel)?;
+
+        ADCX::calibration_init();
+        ADCX::set_init_code(self.init_codes[attenuation as usize]);
+
+        ADCX::config_onetime_sample(channel, attenuation as u8);
+        start_onetime_sample::<ADCX>(&self.sar_power);
+
+        Ok(())
+    }
 }
 
 impl<'d, ADCX> Adc<'d, ADCX, Blocking>
@@ -462,7 +454,7 @@ where
     ADCX: RegisterAccess + 'd,
 {
     /// Creates a new ADC instance with the given configuration.
-    pub fn new(adc_instance: ADCX, config: AdcConfig<ADCX>) -> Self
+    pub fn new(adc_instance: ADCX, config: AdcConfig<ADCX>) -> Result<Self, Error>
     where
         ADCX: super::AdcCalEfuse + super::CalibrationAccess,
     {
@@ -478,7 +470,7 @@ where
         // already be set here and would make the first read return a stale result.
         ADCX::reset();
 
-        Adc {
+        Ok(Adc {
             _adc: adc_instance,
             attenuations: config.attenuations,
             init_codes,
@@ -487,7 +479,7 @@ where
             _clock: clock,
             sar_power,
             _phantom: PhantomData,
-        }
+        })
     }
 
     /// Reconfigures the ADC driver to operate in asynchronous mode.
@@ -517,19 +509,19 @@ where
     /// expected that the ADC will be able to sample whatever channel
     /// underlies the pin.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the channel was not configured in [`AdcConfig`].
+    /// Returns [`Error::ChannelNotConfigured`] if the channel was not configured in
+    /// [`AdcConfig`].
     pub fn read_oneshot<PIN, CS>(
         &mut self,
         pin: &mut super::AdcPin<PIN, ADCX, CS>,
-    ) -> nb::Result<u16, ()>
+    ) -> nb::Result<u16, Error>
     where
         PIN: super::AdcChannel,
         CS: super::AdcCalScheme<ADCX>,
     {
         let channel = pin.pin.adc_channel();
-        let attenuation = super::channel_attenuation(&self.attenuations, channel);
 
         if let Some(active_channel) = self.active_channel {
             // There is conversion in progress:
@@ -540,13 +532,8 @@ where
             }
         } else {
             // If no conversions are in progress, start a new one for given channel
+            self.start_sample(pin).map_err(nb::Error::Other)?;
             self.active_channel = Some(channel);
-
-            ADCX::calibration_init();
-            ADCX::set_init_code(self.init_codes[attenuation as usize]);
-
-            ADCX::config_onetime_sample(channel, attenuation as u8);
-            start_onetime_sample::<ADCX>(&self.sar_power);
         }
 
         // Wait for ADC to finish conversion
@@ -586,7 +573,7 @@ impl super::AdcCalEfuse for crate::peripherals::ADC1<'_> {
         crate::efuse::rtc_calib_init_code(AdcCalibUnit::ADC1, atten)
     }
 
-    fn cal_mv(atten: Attenuation) -> u16 {
+    fn cal_mv(atten: Attenuation) -> Option<u16> {
         crate::efuse::rtc_calib_cal_mv(AdcCalibUnit::ADC1, atten)
     }
 
@@ -594,7 +581,7 @@ impl super::AdcCalEfuse for crate::peripherals::ADC1<'_> {
         crate::efuse::rtc_calib_cal_code(AdcCalibUnit::ADC1, atten)
     }
 
-    #[cfg(any(esp32c5, esp32c6, esp32c61, esp32h2))]
+    #[cfg(adc_channel_compensation)]
     fn cal_chan_compens(atten: Attenuation, channel: u8) -> Option<i32> {
         crate::efuse::rtc_calib_get_chan_compens(AdcCalibUnit::ADC1, channel, atten)
     }
@@ -629,23 +616,20 @@ where
     /// expected that the ADC will be able to sample whatever channel
     /// underlies the pin.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the channel was not configured in [`AdcConfig`].
-    pub async fn read_oneshot<PIN, CS>(&mut self, pin: &mut super::AdcPin<PIN, ADCX, CS>) -> u16
+    /// Returns [`Error::ChannelNotConfigured`] if the channel was not configured in
+    /// [`AdcConfig`].
+    pub async fn read_oneshot<PIN, CS>(
+        &mut self,
+        pin: &mut super::AdcPin<PIN, ADCX, CS>,
+    ) -> Result<u16, Error>
     where
         ADCX: Instance,
         PIN: super::AdcChannel,
         CS: super::AdcCalScheme<ADCX>,
     {
-        let channel = pin.pin.adc_channel();
-        let attenuation = super::channel_attenuation(&self.attenuations, channel);
-
-        ADCX::calibration_init();
-        ADCX::set_init_code(self.init_codes[attenuation as usize]);
-
-        ADCX::config_onetime_sample(channel, attenuation as u8);
-        start_onetime_sample::<ADCX>(&self.sar_power);
+        self.start_sample(pin)?;
 
         // Wait for ADC to finish conversion and get value
         let adc_ready_future = AdcFuture::new(self);
@@ -657,7 +641,7 @@ where
         ADCX::reset();
 
         // Postprocess converted value according to calibration scheme used for pin
-        pin.cal_scheme.adc_val(converted_value)
+        Ok(pin.cal_scheme.adc_val(converted_value))
     }
 }
 

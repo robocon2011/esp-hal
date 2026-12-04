@@ -33,23 +33,12 @@ pub fn tests(
     let is_radio_package = package == Package::HilTestRadio;
 
     // Determine the appropriate build target for the given package and chip:
-    let target = Package::HilTest.target_triple(&chip)?;
+    let target = package.target_triple(&chip)?;
 
     // Load all test metadata first so we can differentiate between:
     // - unknown test selectors (typos)
     // - valid tests that are unsupported for the selected chip.
-    let bins_root = package_path.join("src").join("bin");
-    let mut all_tests = crate::firmware::load(&bins_root)?;
-    if is_radio_package {
-        let tests_root = bins_root.join("tests");
-        if tests_root.exists() {
-            all_tests.extend(crate::firmware::load(&tests_root)?);
-        }
-        let support_root = bins_root.join("support");
-        if support_root.exists() {
-            all_tests.extend(crate::firmware::load(&support_root)?);
-        }
-    }
+    let mut all_tests = crate::firmware::load_package(workspace, package)?;
     all_tests.sort_by_key(|a| a.binary_name());
     let tests_for_chip = all_tests
         .iter()
@@ -67,6 +56,7 @@ pub fn tests(
 
     let mut commands = CargoCommandBatcher::new();
     let mut artifact_meta = HashMap::<String, firmware::Metadata>::new();
+    let mut unsupported_for_chip: Vec<String> = Vec::new();
     // Execute the specified action:
     // If user sets some specific test(s)
     if let Some(test_arg) = test {
@@ -78,7 +68,6 @@ pub fn tests(
         }
 
         let mut unknown_selected: Vec<String> = Vec::new();
-        let mut unsupported_for_chip: Vec<String> = Vec::new();
 
         for selected in trimmed.into_iter().filter(|s| !s.is_empty()) {
             let (test_arg, filter) = match selected.split_once("::") {
@@ -331,8 +320,22 @@ pub fn tests(
         )?;
     }
 
+    if let CargoAction::Build(Some(out_dir)) = &action
+        && !unsupported_for_chip.is_empty()
+        && !built_artifacts.is_empty()
+    {
+        let path = out_dir
+            .join(chip.to_string())
+            .join(SKIPPED_SELECTORS_FILENAME);
+        std::fs::write(&path, serde_json::to_string(&unsupported_for_chip)?)
+            .with_context(|| format!("Failed to write {}", path.display()))?;
+    }
+
     Ok(())
 }
+
+/// Lists the selectors that `elfs` may leave unmatched, because they have no test for the chip.
+pub(crate) const SKIPPED_SELECTORS_FILENAME: &str = "skipped-selectors.json";
 
 const RADIO_ELF_MANIFEST_FILENAME: &str = "radio-elfs.json";
 

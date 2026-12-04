@@ -1,4 +1,4 @@
-use super::{DataPartitionSubType, PartitionType, RAW_ENTRY_LEN};
+use super::{DataPartitionSubType, Error, PartitionType, RAW_ENTRY_LEN};
 
 /// Represents a single partition entry.
 #[derive(Clone, Copy)]
@@ -93,8 +93,8 @@ impl PartitionEntry {
         #[cfg(not(feature = "std"))]
         let enabled = esp_hal::efuse::flash_encryption();
 
-        // Same types as `is_partition_encrypted` in ESP-IDF, minus TEE OTA, which this crate
-        // does not know: <https://github.com/espressif/esp-idf/blob/188e3e55bb20505b5fa9dc49ee390bf42c58b4ee/components/esp_partition/partition.c#L73-L94>
+        // With flash encryption enabled, these types are always encrypted.
+        // See <https://github.com/espressif/esp-idf/blob/188e3e55bb20505b5fa9dc49ee390bf42c58b4ee/components/esp_partition/partition.c#L73-L94>.
         enabled
             && (self.is_encrypted()
                 || matches!(
@@ -104,18 +104,35 @@ impl PartitionEntry {
                         | PartitionType::PartitionTable(_)
                         | PartitionType::Data(DataPartitionSubType::NvsKeys)
                         | PartitionType::Data(DataPartitionSubType::Ota)
+                        | PartitionType::Data(DataPartitionSubType::TeeOta)
+                        | PartitionType::Unknown {
+                            raw_type: 0 | 2 | 3,
+                            ..
+                        }
                 ))
     }
 
     /// Returns the partition type (type and sub-type).
+    ///
+    /// Returns [`PartitionType::Custom`] for an application-defined type, and
+    /// [`PartitionType::Unknown`] if this crate does not know the type or the sub-type.
     pub fn partition_type(&self) -> PartitionType {
-        match self.raw_type() {
-            0 => PartitionType::App(unwrap!(self.raw_subtype().try_into())),
-            1 => PartitionType::Data(unwrap!(self.raw_subtype().try_into())),
-            2 => PartitionType::Bootloader(unwrap!(self.raw_subtype().try_into())),
-            3 => PartitionType::PartitionTable(unwrap!(self.raw_subtype().try_into())),
-            _ => unreachable!(),
-        }
+        let (raw_type, raw_subtype) = (self.raw_type(), self.raw_subtype());
+        let known = match raw_type {
+            0 => raw_subtype.try_into().map(PartitionType::App),
+            1 => raw_subtype.try_into().map(PartitionType::Data),
+            2 => raw_subtype.try_into().map(PartitionType::Bootloader),
+            3 => raw_subtype.try_into().map(PartitionType::PartitionTable),
+            0x40..=0xFE => Ok(PartitionType::Custom {
+                raw_type,
+                raw_subtype,
+            }),
+            _ => Err(Error::Invalid),
+        };
+        known.unwrap_or(PartitionType::Unknown {
+            raw_type,
+            raw_subtype,
+        })
     }
 }
 

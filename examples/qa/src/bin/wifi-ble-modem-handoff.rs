@@ -16,6 +16,7 @@ use embassy_futures::{join::join, select::select};
 use embassy_time::{Duration, Timer};
 use esp_alloc as _;
 use esp_backtrace as _;
+use esp_bootloader_esp_idf::RECLAIMED_MEMORY_SIZE;
 use esp_hal::{clock::CpuClock, ram, rng::Rng, system::software_reset, timer::timg::TimerGroup};
 use esp_radio::{
     ble::controller::BleConnector,
@@ -89,11 +90,11 @@ struct BatteryService {
 fn init_heap() {
     cfg_select! {
         feature = "esp32" => {
-            esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 96 * 1024);
+            esp_alloc::heap_allocator!(#[ram(reclaimed)] size: RECLAIMED_MEMORY_SIZE);
             esp_alloc::heap_allocator!(size: 24 * 1024);
         }
         _ => {
-            esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
+            esp_alloc::heap_allocator!(#[ram(reclaimed)] size: RECLAIMED_MEMORY_SIZE);
             esp_alloc::heap_allocator!(size: 64 * 1024);
         }
     }
@@ -101,10 +102,9 @@ fn init_heap() {
 
 #[esp_hal::main]
 async fn main(_s: Spawner) -> ! {
-    esp_println::logger::init_logger_from_env();
-
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    esp_log::init_uart!(peripherals);
 
     init_heap();
 

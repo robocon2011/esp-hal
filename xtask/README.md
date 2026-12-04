@@ -155,20 +155,20 @@ Manifest consistency tests (for example `cargo test chip_coverage`) live in the
 `xtask` crate itself. CI covers them with `cd xtask && cargo test --features release`
 in the same `host-tests` job. Run that locally the same way.
 
-**Detection is not enough.** Each package with host tests also needs a match arm
-in `run_host_tests` (`xtask/src/lib.rs`). Without it, xtask fails with
-`Instructions for host testing were not provided for: '<package>'` even though
-the tests compile with `cargo test -p <package>`.
+**Detection is not enough.** Each package with host tests also needs `host-test-configs`
+under `[package.metadata.espressif]` in its `Cargo.toml`. Without it, xtask fails with
+`Instructions for host testing were not provided in Cargo.toml (\`host-test-configs\`) for: '<package>'`
+even though the tests compile with `cargo test -p <package>`.
 
 When adding host tests to a package:
 
 1. Add the tests (`#[test]` in `src/`, and/or `tests/*.rs` integration tests).
-2. Add a `Package::<Name> => { ... }` arm to `run_host_tests` with the right
-   `cargo test` invocation (features, `--lib`, `--tests`, Miri, etc.). Copy a
+2. Add a `host-test-configs` array under `[package.metadata.espressif]` in the crate's `Cargo.toml`
+   with the right `cargo test` options (`features`, `cargo-args`, `test-args`, `miri`). Copy a
    similar package if unsure.
 3. Verify with `cargo xtask host-tests <package>`.
 
-## Package metadata: `check-configs`, `clippy-configs`, `doc-config`, `semver-config`
+## Package metadata: `check-configs`, `clippy-configs`, `doc-config`, `semver-config`, `host-test-configs`
 
 Published crates can list CI check, clippy, documentation, and semver cases under
 `[package.metadata.espressif]` in their `Cargo.toml`. Each case is one inline table; `features`
@@ -219,9 +219,15 @@ single inline tables.
 `clippy-configs`; documentation builds read `doc-config`; semver checks read `semver-config`. If `check-configs` is absent, a single
 default case with no features and no env overrides is used. `CI`, `DEFMT_LOG`, and `ESP_LOG`
 (check only) are always set by xtask and override duplicate keys from metadata. Documentation
-builds and doc-tests always set `RUSTDOCFLAGS` (and `ESP_HAL_DOCTEST` for doc-tests) and override
+builds and doc-tests always set `RUSTDOCFLAGS` and override
 duplicate keys from `doc-config`. Semver checks always set `RUSTDOCFLAGS` and override duplicate
 keys from `semver-config`.
+
+Other optional keys under `[package.metadata.espressif]`:
+
+- `host-test-configs` — array of host `cargo test` cases (`features`, `cargo-args`, `test-args`, `miri`); see [Host tests](#host-tests) above.
+- `host-features` — array of cargo features enabled when building or checking a host-buildable package on the host target.
+- `aliases` — array of short CLI aliases accepted for the package in `cargo xtask` commands (for example `["test", "tests"]` on `hil-test` or `["qa"]` on `qa-test`).
 
 ## Test/example metadata use
 
@@ -356,6 +362,15 @@ of configuration can be specified this way.
 This key is additive. The unnamed list is added to named lists, and multiple lists with the
 same name are merged.
 
+### `//% DEFAULT-FEATURES`
+
+Set to `false` to build with `--no-default-features`. This disables only the default features
+of the package that contains the test or example, not the default features of its dependencies.
+
+```
+//% DEFAULT-FEATURES: false
+```
+
 ### Working with multiple metadata configurations
 
 Processing a file will create one configuration, or however many names (that is, the list of
@@ -380,6 +395,10 @@ parameters match multiple files, they will be built or executed in succession.
 For example, running `cargo xtask test esp32 embassy_test` will run both
 `embassy_test_single_integrated` and `embassy_test_multiple_integrated`, but you can also
 run `cargo xtask test esp32 embassy_test_multiple_integrated` to select only one.
+
+To run only some test cases of a binary, add a filter as `binary::filter`. For example,
+`cargo xtask test esp32 gpio::pad_hold` runs the test cases of `gpio` whose name contains
+`pad_hold`.
 
 In this example, running the `cargo xtask build tests esp32 embassy_test` command creates an
 `embassy_test_single_integrated` and an `embassy_test_multiple_integrated` binary.

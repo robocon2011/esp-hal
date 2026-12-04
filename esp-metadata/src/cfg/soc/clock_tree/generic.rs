@@ -31,7 +31,7 @@ use crate::{
             expr_compiler::{ExprCompiler, Operand},
             mux::{MultiplexerVariant, variant_bounds},
         },
-        soc::ProcessedClockData,
+        soc::{ApplyTarget, ProcessedClockData},
     },
     number,
 };
@@ -110,6 +110,10 @@ pub struct Generic {
     #[serde(default)]
     always_on: bool,
 
+    /// Counts the consumers of an `always_on` node.
+    #[serde(default)]
+    refcounted: bool,
+
     #[serde(default)]
     wake_locking: bool,
 
@@ -175,6 +179,10 @@ impl ClockTreeNodeType for Generic {
 
     fn always_on(&self) -> bool {
         self.always_on
+    }
+
+    fn refcounted(&self) -> bool {
+        self.refcounted
     }
 
     fn wake_locking(&self) -> bool {
@@ -291,8 +299,26 @@ impl ClockTreeNodeType for Generic {
         // TODO: support reject exprs - implement `value(node, property)` in expressions
 
         let func_body = if num_inputs == 1 {
+            let hal_target = if instance.update_group.is_some() {
+                quote! { group }
+            } else {
+                quote! { clocks }
+            };
+            // An always-on node holds its source from the first configuration on.
+            let hold_upstream = if instance.properties.always_on() {
+                let request_upstream =
+                    self.impl_request_upstream(instance, tree, quote! { config });
+                quote! {
+                    if old_config.is_none() {
+                        #request_upstream
+                    }
+                }
+            } else {
+                quote! {}
+            };
             quote! {
-                #hal_impl(clocks, old_config, config);
+                #hold_upstream
+                #hal_impl(#hal_target, old_config, config);
             }
         } else {
             let request_upstream = self.impl_request_upstream(instance, tree, quote! { config });
@@ -335,17 +361,18 @@ impl ClockTreeNodeType for Generic {
                 quote! {}
             };
 
-            if let Some(refcount_accessor) = instance.properties.refcount_accessor() {
+            if let Some(refcount_accessor) = instance.properties.refcount_accessor()
+                && !instance.properties.always_on()
+            {
                 quote! {
                     #configures
-                    if #refcount_accessor > 0 {
+                    let active = #refcount_accessor > 0;
+                    if active {
                         #request_upstream
-                        #hal_impl(clocks, old_config, config);
-                        if let Some(old_config) = old_config {
-                            #release_upstream
-                        }
-                    } else {
-                        #hal_impl(clocks, old_config, config);
+                    }
+                    #hal_impl(clocks, old_config, config);
+                    if active && let Some(old_config) = old_config {
+                        #release_upstream
                     }
                 }
             } else {
@@ -378,9 +405,20 @@ impl ClockTreeNodeType for Generic {
         });
 
         let config_field = instance.properties.indexed_config_accessor();
+        let (params, clock_binding) = if instance.update_group.is_some() {
+            let target = instance.config_apply_target(ApplyTarget::Used);
+            (
+                quote! { #target },
+                quote! { let clocks = &mut *group.clocks; },
+            )
+        } else {
+            (quote! { #(#receiver,)* clocks: &mut ClockTree }, quote! {})
+        };
+
         quote! {
-            pub fn #apply_fn_name(#(#receiver,)* clocks: &mut ClockTree, config: #ty_name) {
+            pub fn #apply_fn_name(#params, config: #ty_name) {
                 #reject_exprs
+                #clock_binding
                 let old_config = #config_field.replace(config);
 
                 #refresh_call
@@ -388,6 +426,20 @@ impl ClockTreeNodeType for Generic {
                 #func_body
             }
         }
+    }
+
+    fn update_group_release(
+        &self,
+        instance: &ClockTreeNodeInstance,
+        _tree: &ProcessedClockData,
+        _selector: TokenStream,
+    ) -> Result<Option<TokenStream>> {
+        anyhow::ensure!(
+            self.upstream_clocks().len() == 1,
+            "Clock node `{}`: a generic node with a source parameter can not be in an update group",
+            instance.name_str()
+        );
+        Ok(None)
     }
 
     fn validate_configures_expr(

@@ -3,6 +3,10 @@
 //! esp-idf moves these with plain register loops and not with the PAU regdma engine
 //! (`esp32c6/sleep_cpu.c:237-258`).
 
+use procmacros::ram;
+
+use crate::private::panic_free::{load_word, store_word};
+
 /// A run of device registers that the CPU power-down loses.
 pub(crate) struct DeviceRegion {
     start: *const u32,
@@ -17,40 +21,49 @@ impl DeviceRegion {
 
 /// Reads every region into `frame`, in the order of `regions`.
 ///
-/// # Panics
-///
-/// Panics if `frame` is shorter than the regions need.
-#[crate::ram]
+/// Stops at the end of `frame` if the regions hold more words.
+#[ram(unstable(checked))]
 pub(crate) fn save(regions: &[DeviceRegion], frame: &mut [u32]) {
-    let mut offset = 0;
-    for region in regions {
-        for word in 0..region.words {
+    // Do not use slice iterators. With debug assertions, they check the pointer arithmetic, and
+    // the panic path is in flash.
+    let mut slot = 0;
+    let mut r = 0;
+    while r < regions.len() {
+        let region = &regions[r];
+        let mut word = 0;
+        while word < region.words {
+            if slot >= frame.len() {
+                return;
+            }
             // SAFETY: a chip module builds every region from a register block that the chip has.
-            frame[offset] = unsafe { region.start.add(word).read_volatile() };
-            offset += 1;
+            frame[slot] = unsafe { load_word(region.start.wrapping_add(word)) };
+            slot += 1;
+            word += 1;
         }
+        r += 1;
     }
 }
 
 /// Writes `frame` back to every region, in the order of `regions`.
 ///
-/// # Panics
-///
-/// Panics if `frame` is shorter than the regions need.
-#[crate::ram]
+/// Stops at the end of `frame` if the regions hold more words.
+#[ram(unstable(checked))]
 pub(crate) fn restore(regions: &[DeviceRegion], frame: &[u32]) {
-    let mut offset = 0;
-    for region in regions {
-        for word in 0..region.words {
+    // Do not use slice iterators. See `save`.
+    let mut slot = 0;
+    let mut r = 0;
+    while r < regions.len() {
+        let region = &regions[r];
+        let mut word = 0;
+        while word < region.words {
+            if slot >= frame.len() {
+                return;
+            }
             // SAFETY: a chip module builds every region from a register block that the chip has.
-            unsafe {
-                region
-                    .start
-                    .add(word)
-                    .cast_mut()
-                    .write_volatile(frame[offset])
-            };
-            offset += 1;
+            unsafe { store_word(region.start.wrapping_add(word).cast_mut(), frame[slot]) };
+            slot += 1;
+            word += 1;
         }
+        r += 1;
     }
 }

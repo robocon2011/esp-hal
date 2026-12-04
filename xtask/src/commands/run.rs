@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -10,6 +10,7 @@ use clap::Args;
 use serde::Deserialize;
 use strum::IntoEnumIterator as _;
 
+use super::tests::SKIPPED_SELECTORS_FILENAME;
 use crate::{
     Package,
     cargo::{CargoAction, CargoArgsBuilder},
@@ -140,8 +141,10 @@ pub fn run_doc_tests_for_package(workspace: &Path, package: Package, chip: Chip)
     for (key, value) in &doc_config.env {
         builder.add_env_var(key, value);
     }
-    builder.add_env_var("RUSTDOCFLAGS", "--cfg docsrs --cfg not_really_docsrs");
-    builder.add_env_var("ESP_HAL_DOCTEST", "1");
+    builder.add_env_var(
+        "RUSTDOCFLAGS",
+        "--cfg docsrs --cfg not_really_docsrs -D warnings",
+    );
 
     let command = crate::cargo::CargoCommandBatcher::build_one_for_cargo(&builder);
     log::debug!("{command:#?}");
@@ -167,10 +170,10 @@ pub fn run_elfs(args: RunElfsArgs) -> Result<()> {
         if !path.is_file() {
             continue;
         }
-        if path
-            .file_name()
-            .is_some_and(|name| name == std::ffi::OsStr::new(RADIO_ELF_MANIFEST_FILENAME))
-        {
+        if path.file_name().is_some_and(|name| {
+            name == std::ffi::OsStr::new(RADIO_ELF_MANIFEST_FILENAME)
+                || name == std::ffi::OsStr::new(SKIPPED_SELECTORS_FILENAME)
+        }) {
             continue;
         }
 
@@ -318,10 +321,24 @@ pub fn run_elfs(args: RunElfsArgs) -> Result<()> {
         .filter(|(_, matched)| !**matched)
         .map(|(filter, _)| filter.raw.as_str())
         .collect::<Vec<_>>();
+    let skipped_selectors = load_skipped_selectors(&args.path)?;
+    let (skipped, unmatched): (Vec<_>, Vec<_>) = unmatched.into_iter().partition(|raw| {
+        let raw = raw.to_lowercase();
+        skipped_selectors
+            .iter()
+            .any(|name| name.to_lowercase().contains(&raw))
+    });
     if !unmatched.is_empty() {
         bail!(
             "ELF selector did not match any artifact: {}",
             unmatched.join(", ")
+        );
+    }
+    if !skipped.is_empty() {
+        log::warn!(
+            "Skipping selectors without a test for '{}': {}",
+            args.chip,
+            skipped.join(", ")
         );
     }
 
@@ -358,7 +375,10 @@ fn parse_elf_filters(raw_filters: &[String]) -> Result<Vec<ElfFilter>> {
             None => (raw, None),
         };
 
-        let binary = binary.trim().to_lowercase();
+        let mut binary = binary.trim().to_lowercase();
+        if let Some(stem) = binary.strip_suffix(".rs") {
+            binary = stem.to_string();
+        }
         if binary.is_empty() {
             bail!("Empty binary filter in ELF selector '{raw}' is not allowed");
         }
@@ -420,6 +440,18 @@ fn load_radio_test_manifest(path: &Path) -> Result<Option<HashMap<String, RadioE
     Ok(Some(by_artifact))
 }
 
+fn load_skipped_selectors(path: &Path) -> Result<HashSet<String>> {
+    let skipped_path = path.join(SKIPPED_SELECTORS_FILENAME);
+    if !skipped_path.exists() {
+        return Ok(HashSet::new());
+    }
+
+    let content = fs::read_to_string(&skipped_path)
+        .with_context(|| format!("Failed to read {}", skipped_path.display()))?;
+    serde_json::from_str(&content)
+        .with_context(|| format!("Failed to parse {}", skipped_path.display()))
+}
+
 fn resolve_harness_binary_path(elfs: &[(String, PathBuf)], harness_name: &str) -> Option<PathBuf> {
     if let Some((_, path)) = elfs.iter().find(|(name, _)| name == harness_name) {
         return Some(path.clone());
@@ -456,7 +488,7 @@ pub fn run_examples(
         log::info!("Running example '{}'", example.output_file_name());
 
         if interactive {
-            if let Some(description) = example.description() {
+            if let Some(description) = example.description_for(&target) {
                 log::info!(
                     "\n\n{}\n\nPress ENTER to run example, `s` to skip",
                     description.trim()
